@@ -1,0 +1,56 @@
+name: Build PanVK Mali-G720 (Personal AI-Assisted Test)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config glslang-tools spirv-tools \
+            python3-mako python3-packaging python3-yaml \
+            bison flex cmake libzstd-dev zlib1g-dev libexpat1-dev libelf-dev \
+            clang llvm-dev libclang-dev libclang-cpp-dev \
+            libclc-18-dev libllvmspirvlib-18-dev
+
+      - name: Locate or download Android NDK
+        id: ndk
+        run: |
+          NDK_DIR=""
+          for candidate in "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" /usr/local/lib/android/sdk/ndk/*; do
+            if [ -n "$candidate" ] && [ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" ]; then
+              NDK_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ]; then
+            echo "Preinstalled NDK not found; downloading NDK r27c..."
+            curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            unzip -q /tmp/ndk.zip -d /tmp/ndk
+            NDK_DIR=/tmp/ndk/android-ndk-r27c
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "path=$NDK_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package PanVK ARM64 driver
+        run: |
+          sed -i 's/\r$//' build.sh
+          chmod +x build.sh
+          ./build.sh "${{ steps.ndk.outputs.path }}"
+          ls -lh dist/
+
+      - name: Upload driver ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mali-panvk-g720-personal-fix
+          path: dist/*.zip
+          retention-days: 14

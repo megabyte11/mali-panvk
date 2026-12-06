@@ -1,3 +1,7 @@
+> **Aviso / Disclaimer:** Este fork es un **experimento personal asistido con IA**, no es un proyecto serio ni oficial ni mantenido. Solo se creó para intentar solucionar un inconveniente personal de compatibilidad (`SHAREABILITY_FAULT / exception 0x88`) en un POCO X7 Pro (Dimensity 8400-Ultra / Mali-G720). Todo el crédito del trabajo original corresponde a [JimVulkan](https://github.com/JimVulkan/mali-panvk) y a los autores de Mesa / PanVK.
+>
+> *(Personal AI-assisted experiment — not a serious or maintained project, just a quick personal build attempting to troubleshoot a Mali-G720 `0x88` fault. All credit goes to JimVulkan and the Mesa/PanVK authors.)*
+
 # PanVK for Mali on kbase
 
 A port of Mesa's PanVK Vulkan driver to Arm Mali GPUs on stock Android, based on Mesa

@@ -152,6 +152,7 @@ union kbase_ioctl_mem_import {
 /* What a SAME_VA import reports back instead of SAME_VA: gpu_va is a cookie to mmap. Measured,
  * the returned flags are 0x500f for a request of 0x200f. */
 #define BASE_MEM_NEED_MMAP       (1ull << 14)
+#define BASE_MEM_IMPORT_SHARED   (1ull << 18)
 
 /* kbase reserves low mmap page offsets for special handles. */
 #define BASE_MEM_MAP_TRACKING_HANDLE (3ull << 12)
@@ -182,8 +183,8 @@ union kbase_ioctl_mem_import {
  * KBASE_GROW_INITIAL_PAGES and lets a GPU fault commit the rest KBASE_GROW_STEP_PAGES at a time,
  * which is what the DRM drivers' heap BOs do. */
 #define BASE_MEM_GROW_ON_GPF     (1ull << 9)
-#define KBASE_GROW_INITIAL_PAGES 256ull
-#define KBASE_GROW_STEP_PAGES    512ull
+#define KBASE_GROW_INITIAL_PAGES 1024ull
+#define KBASE_GROW_STEP_PAGES    1024ull
 
 /* What the vendor reserves. Also the only shape the exec zone accepts: adding GPU_WR to
  * KBASE_MEM_FLAGS_EXEC is refused with ENOMEM, and so is dropping GPU_RD -- the zone is for
@@ -781,26 +782,47 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    if (!bo)
       return NULL;
 
-   /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
-    * allocates, and an import is the exporter's. */
+   /* Prefer inner-shareable shared import (0x4080f) on Mali-G720 / MediaTek kbase-csf
+    * platforms with coherency=0 to avoid SHAREABILITY_FAULT (0x88) on shared dma-bufs,
+    * falling back safely to SAME_VA variants if a kernel rejects those flags. */
+   const uint64_t flag_candidates[] = {
+      0xfull | BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED,
+      0xfull | BASE_MEM_SAME_VA | BASE_MEM_COHERENT_LOCAL,
+      0xfull | BASE_MEM_SAME_VA,
+   };
    int dmabuf = fd;
    union kbase_ioctl_mem_import req;
-   memset(&req, 0, sizeof(req));
-   req.in.flags = 0xfull | BASE_MEM_SAME_VA;
-   req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
-   req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
    static bool import_40;
-   int ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
-                                                : KBASE_IOCTL_MEM_IMPORT, &req);
-   if (ret && errno == ENOTTY && !import_40) {
-      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT_40, &req);
-      if (!ret)
-         import_40 = true;
+   static bool logged_import_flags;
+   int ret = -1;
+   uint64_t chosen_flags = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(flag_candidates); i++) {
+      memset(&req, 0, sizeof(req));
+      req.in.flags = flag_candidates[i];
+      req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+      req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+      ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
+                                              : KBASE_IOCTL_MEM_IMPORT, &req);
+      if (ret && errno == ENOTTY && !import_40) {
+         ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT_40, &req);
+         if (!ret)
+            import_40 = true;
+      }
+      if (!ret) {
+         chosen_flags = flag_candidates[i];
+         break;
+      }
    }
    if (ret) {
       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
       pan_kmod_dev_free(dev, bo);
       return NULL;
+   }
+   if (!logged_import_flags) {
+      logged_import_flags = true;
+      mesa_logi("kbase: MEM_IMPORT ok (in_flags=0x%" PRIx64 ", out_flags=0x%" PRIx64 ", pages=%" PRIu64 ")",
+                chosen_flags, (uint64_t)req.out.flags, (uint64_t)req.out.va_pages);
    }
 
    const uint64_t pages = req.out.va_pages;
@@ -2172,7 +2194,7 @@ struct kbase_ioctl_cs_tiler_heap_term {
 #define CS_OP_SYNC_ADD64    51u
 #define CS_OP_SYNC_WAIT64   53u
 
-#define KBASE_CSF_RING_SIZE (64 * 1024)
+#define KBASE_CSF_RING_SIZE (128 * 1024)
 #define KBASE_CSF_MAX_SUBS  256
 
 struct kbase_csf_ring {

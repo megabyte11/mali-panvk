@@ -101,7 +101,9 @@ EOF
 
 if [ ! -f "$BUILD/build.ninja" ]; then
    meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
-      -Dbuildtype=debugoptimized -Db_ndebug=true \
+      -Dbuildtype=release -Db_ndebug=true \
+      -Dc_args='-O3 -march=armv8.2-a+fp16+dotprod' \
+      -Dcpp_args='-O3 -march=armv8.2-a+fp16+dotprod' \
       -Dplatforms=android -Dplatform-sdk-version=31 -Dandroid-stub=true -Dandroid-strict=false \
       -Dandroid-libbacktrace=disabled \
       -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
