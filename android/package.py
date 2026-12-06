@@ -71,12 +71,14 @@ def main():
         'schemaVersion': 1,
         # Launchers (Winlator, Bannerlator) install a driver into a directory named after this:
         # no path separators, or the install is left behind as "tmp".
-        'name': 'PanVK Mali-G720 Personal Fix (Mesa %s%s)' % (mesa_version, suffix),
+        'name': 'PanVK Mali-G720 POCO X7 Pro Fix (Mesa %s%s)' % (mesa_version, suffix),
         'description': 'Unofficial AI-assisted personal test build based on JimVulkan/mali-panvk '
-                       '(Mesa %s) with inner-shareable MEM_IMPORT (0x4080f), deduplicated CSF L2 '
-                       'flushes, lower-latency completion polling, and -O3 ARMv8.5/Cortex-A725 '
-                       'tuning for POCO X7 Pro (Dimensity 8400-Ultra / Mali-G720 MC7). Not a serious '
-                       'or maintained fork -- personal troubleshooting only.' % mesa_version,
+                       '(Mesa %s) for POCO X7 Pro (Dimensity 8400-Ultra / 8x Cortex-A725 / '
+                       'Mali-G720 MC7, arch v12, coherency=0): inner-shareable MEM_IMPORT '
+                       '(0x4080f) fixing exception 0x88, deduplicated CSF L2 flushes, eventfd '
+                       'instant completion wakeup, stack submit calls, verified disk shader '
+                       'cache, and Cortex-A725 (-mcpu=cortex-a725+nosve) codegen. Personal '
+                       'troubleshooting build only — all credit to JimVulkan and Mesa/PanVK.' % mesa_version,
         'author': 'JimVulkan (personal AI-assisted patch by megabyte11)',
         'packageVersion': count,
         'vendor': 'Mesa',

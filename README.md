@@ -2,6 +2,24 @@
 >
 > *(Personal AI-assisted experiment — not a serious or maintained project, just a quick personal build attempting to troubleshoot a Mali-G720 `0x88` fault. All credit goes to JimVulkan and the Mesa/PanVK authors.)*
 
+## Notas de prueba — POCO X7 Pro (Dimensity 8400-Ultra / Mali-G720 MC7)
+
+Probado en un **POCO X7 Pro** (`rodin`, `mt6899`, 8× Cortex-A725 ARMv9.2-A, Mali-G720 MC7 `arch v12`, `coherency=0`, HyperOS 4 / Android 17):
+
+- **Cambios respecto a `JimVulkan/mali-panvk`:**
+  - `kbase_kmod.c`: `MEM_IMPORT` con flags `0x4080f` (`BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED`, con fallback seguro), eliminando `SHAREABILITY_FAULT (exception 0x88)` en dma-bufs compartidos.
+  - `kbase_kmod.c`: deduplicación de `CS_OP_FLUSH_CACHE2` por cola activa en cada `submit`, despertar instantáneo por `eventfd` (`wake_fd`) + polling `0 ms / 1 ms`, y watchdog de `STALL` (3 s) manteniendo sincronización CSF conservadora.
+  - `panvk_vX_gpu_queue.c`: almacenamiento `calls[16]` en stack para evitar `malloc/free` por envío.
+  - `panvk_physical_device.c`: log de verificación de caché de shaders en disco (`panvk: shader disk cache enabled`).
+  - `build.sh`: compilación `-O3 -mcpu=cortex-a725+nosve -fomit-frame-pointer -fno-semantic-interposition -ffunction-sections -fdata-sections` + `-Wl,-O3,--gc-sections,-Bsymbolic-functions` (SVE desactivado para no interferir con handlers `SIGSEGV` de emuladores).
+- **Resultados medidos (God of War III Remastered en AndroBeast, grabando pantalla 11 min 40 s):**
+  - **0 errores GPU** (`0` `exception 0x88`, `0` `GROUP_ERROR_FATAL`, `0` `kbase csf STALL`, `0` crashes en `libvulkan_panfrost.so`).
+  - **38.8 FPS** promedio grabando (mediana 38.4, pico 60.1 FPS), **0.0%** picos >400 ms, **0.9%** picos >200 ms, racha máxima de **140 s seguidos** sin picos >100 ms.
+- **Recomendaciones y limitaciones conocidas:**
+  - Cerrar apps pesadas en segundo plano antes de jugar para liberar RAM.
+  - La primera ejecución tras instalar el driver construye la caché de shaders en disco; en la segunda pasada bajan notablemente los tirones iniciales.
+  - Congelamientos eventuales en sesiones largas (~10–12 min) o `Game stopped (139)` en el menú Load provienen del propio emulador (`libgow3gpu.so` / `shadPS4:GpuComm`), no del driver Vulkan.
+
 # PanVK for Mali on kbase
 
 A port of Mesa's PanVK Vulkan driver to Arm Mali GPUs on stock Android, based on Mesa

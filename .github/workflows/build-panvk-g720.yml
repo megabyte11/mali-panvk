@@ -72,7 +72,21 @@ jobs:
         run: |
           TAG="personal-test-latest"
           gh release delete "$TAG" --yes --cleanup-tag || true
+          cat > /tmp/release_notes.md <<'NOTES'
+          > **Aviso:** Compilación personal asistida con IA basada en [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk) y Mesa/PanVK. No es un proyecto oficial ni mantenido — creada solo para resolver un problema personal en **POCO X7 Pro (Dimensity 8400-Ultra / Mali-G720 MC7)**. Todo el crédito original es de JimVulkan y los autores de Mesa/PanVK.
+
+          ### Qué incluye esta versión
+          - Fix `MEM_IMPORT` (`0x4080f` inner-shareable) que elimina `SHAREABILITY_FAULT (exception 0x88)` en Mali-G720 MediaTek (`coherency=0`).
+          - Flushes `CS_OP_FLUSH_CACHE2` deduplicados por cola activa, despertar instantáneo por `eventfd` (`0 ms / 1 ms`), `calls[16]` en stack y sincronización CSF conservadora.
+          - Caché de shaders en disco verificada activa (`panvk: shader disk cache enabled`).
+          - Compilación afinada para **8× Cortex-A725** (`-O3 -mcpu=cortex-a725+nosve -fno-semantic-interposition -Wl,-O3,--gc-sections,-Bsymbolic-functions`).
+
+          ### Consejos de uso (POCO X7 Pro)
+          - Cierra apps pesadas en segundo plano antes de iniciar emuladores exigentes para dejar RAM libre.
+          - La primera partida con el driver recién instalado compila y guarda los shaders en disco; a partir de la segunda ejecución los tirones de carga bajan notablemente.
+          - Cierres `Game stopped (139)` en menús de guardado o congelamientos eventuales tras sesiones largas pueden provenir del propio emulador, no del driver Vulkan.
+          NOTES
           gh release create "$TAG" dist/*.zip \
             --prerelease \
-            --title "PanVK Mali-G720 Personal Test (AI-assisted)" \
-            --notes "Compilación personal asistida con IA (no es un proyecto serio ni oficial). Parche experimental para Mali-G720 (arch v12) intentando corregir el fallo SHAREABILITY_FAULT (exception 0x88) en MEM_IMPORT basado en JimVulkan/mali-panvk."
+            --title "PanVK Mali-G720 POCO X7 Pro Personal Build (AI-assisted)" \
+            --notes-file /tmp/release_notes.md
