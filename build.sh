@@ -79,6 +79,15 @@ if [ "${GRALLOC:-1}" != 0 ]; then
    python3 android/gralloc/mkstubs.py "$BIN/aarch64-linux-android31-clang" "$GRALLOC_DEPS/libs-a12"
 fi
 
+ARCH_FLAG="-march=armv8.2-a+fp16+dotprod"
+if "$BIN/aarch64-linux-android31-clang" -march=armv8.5-a+fp16+dotprod+i8mm -x c -c /dev/null -o /dev/null 2>/dev/null; then
+   ARCH_FLAG="-march=armv8.5-a+fp16+dotprod+i8mm"
+fi
+TUNE_FLAG="-mtune=cortex-a720"
+if "$BIN/aarch64-linux-android31-clang" -mtune=cortex-a725 -x c -c /dev/null -o /dev/null 2>/dev/null; then
+   TUNE_FLAG="-mtune=cortex-a725"
+fi
+
 cat > "$BUILD/cross.ini" <<EOF
 [binaries]
 c = '$BIN/aarch64-linux-android31-clang'
@@ -88,9 +97,10 @@ strip = '$BIN/llvm-strip'
 pkg-config = 'pkg-config'
 
 [built-in options]
-c_args = ['-O3', '-march=armv8.2-a+fp16+dotprod']
-cpp_args = ['-O3', '-march=armv8.2-a+fp16+dotprod']
-cpp_link_args = ['-static-libstdc++']
+c_args = ['-O3', '$ARCH_FLAG', '$TUNE_FLAG', '-fomit-frame-pointer']
+cpp_args = ['-O3', '$ARCH_FLAG', '$TUNE_FLAG', '-fomit-frame-pointer']
+c_link_args = ['-fuse-ld=lld']
+cpp_link_args = ['-fuse-ld=lld', '-static-libstdc++']
 
 [properties]
 # Keep the host's .pc files out of the cross build.
@@ -105,7 +115,7 @@ EOF
 
 if [ ! -f "$BUILD/build.ninja" ]; then
    meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
-      -Dbuildtype=release -Db_ndebug=true \
+      -Dbuildtype=release -Db_ndebug=true -Db_lto=true -Db_lto_mode=thin \
       -Dplatforms=android -Dplatform-sdk-version=31 -Dandroid-stub=true -Dandroid-strict=false \
       -Dandroid-libbacktrace=disabled \
       -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \

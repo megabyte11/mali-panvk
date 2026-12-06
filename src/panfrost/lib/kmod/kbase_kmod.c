@@ -2447,17 +2447,31 @@ kbase_csf_thread(void *arg)
    for (;;) {
       pthread_mutex_lock(&c->lock);
       bool busy = false;
-      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link)
-         busy |= g->nr_subs != 0;
+      bool ready = false;
+      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+         if (!g->nr_subs)
+            continue;
+         busy = true;
+         if (!ready) {
+            const struct kbase_csf_sub *s = &g->subs[g->first_sub];
+            bool done = true;
+            for (unsigned q = 0; q < g->nr_queues && done && !g->faulted; q++) {
+               if (s->mask & BITFIELD_BIT(q))
+                  done = g->seqno[q * 8] >= s->target[q];
+            }
+            if (done)
+               ready = true;
+         }
+      }
       const bool stop = c->stop && !busy;
       pthread_mutex_unlock(&c->lock);
       if (stop)
          break;
 
-      /* The event is a wakeup, not the completion record: the seqnos are. A short timeout
-       * covers an update whose event was consumed before its submission was recorded. */
+      /* The event is a wakeup, not the completion record: the seqnos are. Skip sleeping when
+       * a submission has already finished, and keep busy fallback tight (1 ms) for smoother pacing. */
       struct pollfd pfd = {.fd = kdev->base.fd, .events = POLLIN};
-      if (poll(&pfd, 1, busy ? 2 : 50) > 0 && (pfd.revents & POLLIN)) {
+      if (poll(&pfd, 1, ready ? 0 : (busy ? 1 : 25)) > 0 && (pfd.revents & POLLIN)) {
          uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
          const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
          for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
@@ -2492,7 +2506,7 @@ kbase_csf_thread(void *arg)
 
       if (busy) {
          stall_polls++;
-         if (stall_polls % 1500 == 0) {
+         if (stall_polls % 3000 == 0) {
             pthread_mutex_lock(&c->lock);
             list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
                if (!g->nr_subs)
@@ -2501,7 +2515,7 @@ kbase_csf_thread(void *arg)
                   mesa_logw("kbase csf STALL (%us): group %u queue %u: seqno %" PRIu64 "/%" PRIu64
                             " insert %" PRIu64 " extract %" PRIu64 " active %" PRIu64
                             " subs %u faulted %d error 0x%x",
-                            (stall_polls * 2) / 1000, g->handle, q, (uint64_t)g->seqno[q * 8],
+                            stall_polls / 1000, g->handle, q, (uint64_t)g->seqno[q * 8],
                             g->ring[q].signals, g->ring[q].insert, (uint64_t)g->ring[q].output[0],
                             (uint64_t)g->ring[q].output[1], g->nr_subs, g->faulted,
                             ((volatile uint32_t *)&g->seqno[q * 8])[2]);
@@ -2838,19 +2852,26 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    }
 
    /* The rings are only written from here, one submission at a time per group: the caller
-    * (a vk_queue) serialises submissions. */
+    * (a vk_queue) serialises submissions. All CPU writes happened before submit, so one L2/LSC
+    * clean+invalidate per active queue is enough for every CALL in this submission. */
+   uint32_t flushed_queues = 0;
    for (unsigned i = 0; i < nr_calls; i++) {
       if (!calls[i].size)
          continue;
       struct kbase_csf_ring *r = &g->ring[calls[i].queue];
-      if (!kbase_csf_ring_reserve(g, r, 6 * 8))
+      const bool need_flush = !(flushed_queues & BITFIELD_BIT(calls[i].queue));
+      if (!kbase_csf_ring_reserve(g, r, (need_flush ? 6 : 3) * 8))
          return 0;
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
-      kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                               (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
+      if (need_flush) {
+         flushed_queues |= BITFIELD_BIT(calls[i].queue);
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+         kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
+                                  (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
+      }
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size));
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 1ull << 16));
+      if (need_flush)
+         kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 1ull << 16));
       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
    }
 

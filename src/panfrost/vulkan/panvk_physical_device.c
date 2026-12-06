@@ -218,6 +218,7 @@ init_shader_caches(struct panvk_physical_device *device,
    panvk_android_disk_cache_dir();
 #endif
    device->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+   mesa_logi("panvk: shader disk cache %s", device->vk.disk_cache ? "enabled" : "DISABLED");
 #endif
 }
 
