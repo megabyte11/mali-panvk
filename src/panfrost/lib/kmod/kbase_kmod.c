@@ -29,6 +29,7 @@
 #include <string.h>
 #include <assert.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1158,7 +1159,19 @@ pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
       struct ks_obj *o = ks_get(handles[i]);
       if (o && o->state == KS_SIGNALED)
          continue;
-      if (!o || o->state != KS_SUBMITTED || o->fd < 0) {
+      if (!o || o->state != KS_SUBMITTED) {
+         if (fd >= 0)
+            close(fd);
+         fd = -2;
+         break;
+      }
+      if (o->fd < 0 && o->csf_group) {
+         const int lfd = pan_kmod_kbase_csf_fence_fd(
+            (struct pan_kmod_kbase_csf_group *)o->csf_group, o->csf_seq);
+         if (lfd >= 0)
+            o->fd = lfd;
+      }
+      if (o->fd < 0) {
          if (fd >= 0)
             close(fd);
          fd = -2;
@@ -1275,6 +1288,8 @@ ks_transfer(struct util_sync_provider *p, uint32_t dst, uint64_t dst_point, uint
    if (d && s && d != s) {
       ks_set_state(d, s->state, s->fd >= 0 ? dup(s->fd) : -1);
       d->external = s->external;
+      d->csf_group = s->csf_group;
+      d->csf_seq = s->csf_seq;
       pthread_cond_broadcast(&ks_cond);
    }
    pthread_mutex_unlock(&ks_lock);
@@ -1290,6 +1305,12 @@ ks_export_sync_file(struct util_sync_provider *p, uint32_t handle, int *out_fd)
    int ret = ks_wait_locked(&handle, 1, deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
    struct ks_obj *o = ret ? NULL : ks_get(handle);
    if (o && o->state == KS_SUBMITTED) {
+      if (o->fd < 0 && o->csf_group) {
+         const int lfd = pan_kmod_kbase_csf_fence_fd(
+            (struct pan_kmod_kbase_csf_group *)o->csf_group, o->csf_seq);
+         if (lfd >= 0)
+            o->fd = lfd;
+      }
       if (o->fd >= 0) {
          /* The GPU is still at it: hand out the fence-trigger sync file. */
          *out_fd = dup(o->fd);
@@ -2236,6 +2257,7 @@ struct kbase_csf_dev {
    pthread_cond_t cond;
    struct list_head groups;
    pthread_t thread;
+   int wake_fd;
    bool thread_started, stop;
    /* The KCPU queue the submission fences come from (pan_kmod_kbase_csf_fence_fd). */
    bool kcpu_created;
@@ -2360,6 +2382,7 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
    pthread_cond_init(&c->cond, &attr);
    pthread_condattr_destroy(&attr);
    list_inithead(&c->groups);
+   c->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
    kdev->csfq = c;
    return true;
 }
@@ -2375,8 +2398,15 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
    c->stop = true;
    const bool started = c->thread_started;
    pthread_mutex_unlock(&c->lock);
+   if (c->wake_fd >= 0) {
+      const uint64_t one = 1;
+      ASSERTED ssize_t wr = write(c->wake_fd, &one, sizeof(one));
+      (void)wr;
+   }
    if (started)
       pthread_join(c->thread, NULL);
+   if (c->wake_fd >= 0)
+      close(c->wake_fd);
    if (c->kcpu_created) {
       struct kbase_ioctl_kcpu_queue_delete del = {.id = c->kcpu_id};
       pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &del);
@@ -2468,10 +2498,21 @@ kbase_csf_thread(void *arg)
       if (stop)
          break;
 
-      /* The event is a wakeup, not the completion record: the seqnos are. Skip sleeping when
-       * a submission has already finished, and keep busy fallback tight (1 ms) for smoother pacing. */
-      struct pollfd pfd = {.fd = kdev->base.fd, .events = POLLIN};
-      if (poll(&pfd, 1, ready ? 0 : (busy ? 1 : 25)) > 0 && (pfd.revents & POLLIN)) {
+      /* The event is a wakeup, not the completion record: the seqnos are. Wake immediately on
+       * idle->busy via wake_fd, skip sleeping when ready, and keep busy fallback tight (1 ms). */
+      struct pollfd pfds[2] = {
+         {.fd = kdev->base.fd, .events = POLLIN},
+         {.fd = c->wake_fd, .events = POLLIN},
+      };
+      const nfds_t npfds = c->wake_fd >= 0 ? 2 : 1;
+      if (poll(pfds, npfds, ready ? 0 : (busy ? 1 : 100)) > 0) {
+         if (npfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint64_t drained;
+            while (read(c->wake_fd, &drained, sizeof(drained)) > 0)
+               ;
+         }
+      }
+      if (pfds[0].revents & POLLIN) {
          uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
          const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
          for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
@@ -2733,6 +2774,14 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
    list_del(&g->link);
    pthread_mutex_unlock(&c->lock);
 
+   /* Detach any lingering lazy-fence syncobjs before freeing g. */
+   pthread_mutex_lock(&ks_lock);
+   for (uint32_t i = 0; i < ks_cap; i++) {
+      if (ks_objs[i].csf_group == g)
+         ks_objs[i].csf_group = NULL;
+   }
+   pthread_mutex_unlock(&ks_lock);
+
    struct kbase_ioctl_cs_queue_group_term t = {.group_handle = g->handle};
    pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &t);
    for (unsigned q = 0; q < g->nr_queues; q++) {
@@ -2813,10 +2862,15 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    const unsigned K = kdev->csif.cs_reg_count - 4;
    const uint64_t A = (uint64_t)K, V = (uint64_t)K + 2;
 
-   uint32_t mask = signal_queue_mask;
-   for (unsigned i = 0; i < nr_calls; i++)
-      mask |= BITFIELD_BIT(calls[i].queue);
-   mask &= BITFIELD_MASK(g->nr_queues);
+   uint32_t active_mask = 0;
+   uint32_t req_mask = signal_queue_mask;
+   for (unsigned i = 0; i < nr_calls; i++) {
+      req_mask |= BITFIELD_BIT(calls[i].queue);
+      if (calls[i].size)
+         active_mask |= BITFIELD_BIT(calls[i].queue);
+   }
+   active_mask &= BITFIELD_MASK(g->nr_queues);
+   req_mask &= BITFIELD_MASK(g->nr_queues);
 
    pthread_mutex_lock(&c->lock);
    while (g->nr_subs == KBASE_CSF_MAX_SUBS && !g->faulted)
@@ -2833,13 +2887,27 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       }
    }
    pthread_mutex_unlock(&c->lock);
-   if (faulted || !mask)
+   if (faulted || !req_mask)
       return 0;
 
-   /* Same-group semaphore waits, on the GPU: each queue of this submission first waits until
-    * every queue of the waited one has signaled. */
+   /* Avoid touching idle queues: active queues get new work + cache flush + signal + kick, while
+    * inactive queues that still have earlier work in flight inherit their already-queued target. */
+   struct kbase_csf_sub sub = {.done = done, .data = data};
+   uint32_t kick_mask = active_mask;
+
+   u_foreach_bit(q, req_mask & ~active_mask) {
+      if (g->ring[q].signals > g->seqno[q * 8]) {
+         sub.mask |= BITFIELD_BIT(q);
+         sub.target[q] = g->ring[q].signals;
+      }
+   }
+   if (!kick_mask && (!sub.mask || wait_mask))
+      kick_mask = BITFIELD_BIT(ffs(req_mask) - 1);
+
+   /* Same-group semaphore waits, on the GPU: each kicked queue first waits until every queue of
+    * the waited submission has signaled. */
    if (wait_mask) {
-      u_foreach_bit(q, mask) {
+      u_foreach_bit(q, kick_mask) {
          struct kbase_csf_ring *r = &g->ring[q];
          if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
             return 0;
@@ -2875,18 +2943,19 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
    }
 
-   struct kbase_csf_sub sub = {.mask = mask, .done = done, .data = data};
-   u_foreach_bit(q, mask) {
+   u_foreach_bit(q, kick_mask) {
       struct kbase_csf_ring *r = &g->ring[q];
       /* After a fault the firmware skips everything up to the next ERROR_BARRIER, so a signal
        * before it never lands and the submission would never complete (measured: CS_EXTRACT at
        * CS_INSERT, the seqno one short). The barrier goes before the signal. */
       if (!kbase_csf_ring_reserve(g, r, 16 * 8))
          return 0;
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
-      kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                               (V << 40) | (0xffffull << 16) | (1u << 4) | 1u)); /* clean */
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
+      if (active_mask & BITFIELD_BIT(q)) {
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+         kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
+                                  (V << 40) | (0xffffull << 16) | (1u << 4) | 1u)); /* clean */
+         kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
+      }
       kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));
@@ -2899,25 +2968,34 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
        * objects skipped the frame), and the next one then waited forever for it. */
       while (r->insert % 64)
          kbase_csf_emit(r, 0);
+      sub.mask |= BITFIELD_BIT(q);
       sub.target[q] = ++r->signals;
    }
 
    pthread_mutex_lock(&c->lock);
+   const bool was_idle = !g->nr_subs;
    sub.seq = g->next_seq++;
    g->subs[(g->first_sub + g->nr_subs) % KBASE_CSF_MAX_SUBS] = sub;
    g->nr_subs++;
    pthread_mutex_unlock(&c->lock);
 
-   __sync_synchronize();
-   u_foreach_bit(q, mask) {
-      struct kbase_csf_ring *r = &g->ring[q];
-      r->input[0] = r->insert;
+   if (kick_mask) {
+      __sync_synchronize();
+      u_foreach_bit(q, kick_mask) {
+         struct kbase_csf_ring *r = &g->ring[q];
+         r->input[0] = r->insert;
+      }
+      __sync_synchronize();
+      u_foreach_bit(q, kick_mask) {
+         struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = g->ring[q].va};
+         if (pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
+            mesa_loge("kbase: CS_QUEUE_KICK of queue %u failed (err=%d)", q, errno);
+      }
    }
-   __sync_synchronize();
-   u_foreach_bit(q, mask) {
-      struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = g->ring[q].va};
-      if (pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
-         mesa_loge("kbase: CS_QUEUE_KICK of queue %u failed (err=%d)", q, errno);
+   if (was_idle && c->wake_fd >= 0) {
+      const uint64_t one = 1;
+      ASSERTED ssize_t wr = write(c->wake_fd, &one, sizeof(one));
+      (void)wr;
    }
    return sub.seq;
 }

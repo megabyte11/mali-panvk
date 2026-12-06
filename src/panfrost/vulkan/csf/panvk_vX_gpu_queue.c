@@ -1589,11 +1589,14 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
          container_of(vk_submit->command_buffers[i], struct panvk_cmd_buffer, vk);
 
    const unsigned max_calls = PANVK_SUBQUEUE_COUNT * (1 + nr_cmdbufs);
-   struct pan_kmod_kbase_cs_call *calls = malloc(max_calls * sizeof(*calls));
+   struct pan_kmod_kbase_cs_call stack_calls[16];
+   struct pan_kmod_kbase_cs_call *calls =
+      max_calls <= ARRAY_SIZE(stack_calls) ? stack_calls : malloc(max_calls * sizeof(*calls));
    struct panvk_kbase_csf_done *d =
       malloc(sizeof(*d) + vk_submit->signal_count * sizeof(uint32_t));
    if (!calls || !d) {
-      free(calls);
+      if (calls != stack_calls)
+         free(calls);
       free(d);
       if (refresh)
          panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
@@ -1646,7 +1649,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
                                 BITFIELD_MASK(PANVK_SUBQUEUE_COUNT), wait_seq,
                                 panvk_kbase_csf_done, d);
-   free(calls);
+   if (calls != stack_calls)
+      free(calls);
    if (refresh)
       panvk_per_arch(bc_emu_refresh_end)(dev, refresh, queue->kbase_group, seq);
    if (!seq) {
@@ -1655,19 +1659,13 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       return vk_queue_set_lost(&queue->vk, "kbase: the submission was refused");
    }
 
-   /* A sync file for what this submission signals, so exporting one (a present, a fence fd)
-    * hands the wait to whoever consumes it instead of blocking the CPU here. d may already be
-    * freed by the event thread: the handles come from the submit info. */
+   /* Record the CSF group+seq on signaled syncobjs so same-group waits stay on the GPU and
+    * kernel KCPU sync_file fences are only created lazily if actually exported (e.g. present). */
    if (vk_submit->signal_count) {
       uint32_t handles[vk_submit->signal_count];
       for (uint32_t i = 0; i < vk_submit->signal_count; i++)
          handles[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
       pan_kmod_kbase_sync_attach_csf(handles, vk_submit->signal_count, queue->kbase_group, seq);
-      const int fd = pan_kmod_kbase_csf_fence_fd(queue->kbase_group, seq);
-      if (fd >= 0) {
-         pan_kmod_kbase_sync_attach_fd(handles, vk_submit->signal_count, fd);
-         close(fd);
-      }
    }
 
    if (PANVK_DEBUG(SYNC) || PANVK_DEBUG(TRACE)) {
