@@ -183,8 +183,8 @@ union kbase_ioctl_mem_import {
  * KBASE_GROW_INITIAL_PAGES and lets a GPU fault commit the rest KBASE_GROW_STEP_PAGES at a time,
  * which is what the DRM drivers' heap BOs do. */
 #define BASE_MEM_GROW_ON_GPF     (1ull << 9)
-#define KBASE_GROW_INITIAL_PAGES 1024ull
-#define KBASE_GROW_STEP_PAGES    1024ull
+#define KBASE_GROW_INITIAL_PAGES 256ull
+#define KBASE_GROW_STEP_PAGES    512ull
 
 /* What the vendor reserves. Also the only shape the exec zone accepts: adding GPU_WR to
  * KBASE_MEM_FLAGS_EXEC is refused with ENOMEM, and so is dropping GPU_RD -- the zone is for
@@ -2194,7 +2194,7 @@ struct kbase_ioctl_cs_tiler_heap_term {
 #define CS_OP_SYNC_ADD64    51u
 #define CS_OP_SYNC_WAIT64   53u
 
-#define KBASE_CSF_RING_SIZE (128 * 1024)
+#define KBASE_CSF_RING_SIZE (64 * 1024)
 #define KBASE_CSF_MAX_SUBS  256
 
 struct kbase_csf_ring {
@@ -2442,6 +2442,7 @@ kbase_csf_thread(void *arg)
    /* KBASE_CSF_DEBUG=1: the state of every ring about once a second while work is pending. */
    const bool dbg = debug_get_bool_option("KBASE_CSF_DEBUG", false);
    unsigned polls = 0;
+   unsigned stall_polls = 0;
 
    for (;;) {
       pthread_mutex_lock(&c->lock);
@@ -2461,8 +2462,11 @@ kbase_csf_thread(void *arg)
          const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
          for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
               o += KBASE_CSF_NOTIFICATION_SIZE) {
-            if (notes[o] != KBASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR)
+            if (notes[o] != KBASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR) {
+               if (notes[o] != 0)
+                  mesa_logw("kbase: CSF notification type %u (byte8=%u)", notes[o], notes[o + 8]);
                continue;
+            }
             /* struct base_csf_notification: the group handle at 8, then a
              * base_gpu_queue_group_error: error_type at 16, sideband at 24, status at 32 (the
              * exception type in its low byte), and for a queue error the CS index at 36. */
@@ -2484,6 +2488,29 @@ kbase_csf_thread(void *arg)
             }
             pthread_mutex_unlock(&c->lock);
          }
+      }
+
+      if (busy) {
+         stall_polls++;
+         if (stall_polls % 1500 == 0) {
+            pthread_mutex_lock(&c->lock);
+            list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+               if (!g->nr_subs)
+                  continue;
+               for (unsigned q = 0; q < g->nr_queues; q++) {
+                  mesa_logw("kbase csf STALL (%us): group %u queue %u: seqno %" PRIu64 "/%" PRIu64
+                            " insert %" PRIu64 " extract %" PRIu64 " active %" PRIu64
+                            " subs %u faulted %d error 0x%x",
+                            (stall_polls * 2) / 1000, g->handle, q, (uint64_t)g->seqno[q * 8],
+                            g->ring[q].signals, g->ring[q].insert, (uint64_t)g->ring[q].output[0],
+                            (uint64_t)g->ring[q].output[1], g->nr_subs, g->faulted,
+                            ((volatile uint32_t *)&g->seqno[q * 8])[2]);
+               }
+            }
+            pthread_mutex_unlock(&c->lock);
+         }
+      } else {
+         stall_polls = 0;
       }
 
       if (dbg && busy && ++polls % 500 == 0) {
@@ -2530,6 +2557,7 @@ kbase_csf_thread(void *arg)
             fin[i].done(fin[i].data, fin_ok[i]);
       }
       if (n) {
+         stall_polls = 0;
          pthread_mutex_lock(&c->lock);
          for (unsigned i = 0; i < n; i++)
             fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);

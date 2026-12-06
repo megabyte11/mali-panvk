@@ -73,8 +73,8 @@ def main():
         # no path separators, or the install is left behind as "tmp".
         'name': 'PanVK Mali-G720 Personal Fix (Mesa %s%s)' % (mesa_version, suffix),
         'description': 'Unofficial AI-assisted personal test build based on JimVulkan/mali-panvk '
-                       '(Mesa %s) with inner-shareable MEM_IMPORT (0x4080f), larger CSF tiler/ring '
-                       'defaults and -O3 build for Mali-G720 / Dimensity 8400-Ultra. Not a serious '
+                       '(Mesa %s) with inner-shareable MEM_IMPORT (0x4080f), CSF stall diagnostics '
+                       'and -O3 armv8.2-a build for Mali-G720 / Dimensity 8400-Ultra. Not a serious '
                        'or maintained fork -- personal troubleshooting only.' % mesa_version,
         'author': 'JimVulkan (personal AI-assisted patch by megabyte11)',
         'packageVersion': count,
