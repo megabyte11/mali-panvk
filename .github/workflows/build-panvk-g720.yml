@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-android-arm64:
     runs-on: ubuntu-24.04
@@ -16,11 +19,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config glslang-tools spirv-tools \
-            python3-mako python3-packaging python3-yaml \
+            ninja-build pkg-config glslang-tools spirv-tools \
+            python3-pip python3-mako python3-packaging python3-yaml \
             bison flex cmake libzstd-dev zlib1g-dev libexpat1-dev libelf-dev \
-            clang llvm-dev libclang-dev libclang-cpp-dev \
-            libclc-18-dev libllvmspirvlib-18-dev
+            clang-18 llvm-18-dev libclang-18-dev libclang-cpp18-dev \
+            libclc-18-dev libclc-18 libllvmspirvlib-18-dev
+          sudo pip3 install --break-system-packages 'meson>=1.5.0'
+          sudo ln -sf /usr/bin/llvm-config-18 /usr/local/bin/llvm-config
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          meson --version
+          llvm-config --version
+          glslangValidator --version
+          pkg-config --modversion libclc
 
       - name: Locate or download Android NDK
         id: ndk
@@ -54,3 +65,14 @@ jobs:
           name: mali-panvk-g720-personal-fix
           path: dist/*.zip
           retention-days: 14
+
+      - name: Publish personal test pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="personal-test-latest"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" dist/*.zip \
+            --prerelease \
+            --title "PanVK Mali-G720 Personal Test (AI-assisted)" \
+            --notes "Compilación personal asistida con IA (no es un proyecto serio ni oficial). Parche experimental para Mali-G720 (arch v12) intentando corregir el fallo SHAREABILITY_FAULT (exception 0x88) en MEM_IMPORT basado en JimVulkan/mali-panvk."

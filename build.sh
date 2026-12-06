@@ -87,10 +87,14 @@ ar = '$BIN/llvm-ar'
 strip = '$BIN/llvm-strip'
 pkg-config = 'pkg-config'
 
+[built-in options]
+c_args = ['-O3', '-march=armv8.2-a+fp16+dotprod']
+cpp_args = ['-O3', '-march=armv8.2-a+fp16+dotprod']
+cpp_link_args = ['-static-libstdc++']
+
 [properties]
 # Keep the host's .pc files out of the cross build.
 pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
-cpp_link_args = ['-static-libstdc++']
 
 [host_machine]
 system = 'android'
@@ -102,8 +106,6 @@ EOF
 if [ ! -f "$BUILD/build.ninja" ]; then
    meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
       -Dbuildtype=release -Db_ndebug=true \
-      -Dc_args='-O3 -march=armv8.2-a+fp16+dotprod' \
-      -Dcpp_args='-O3 -march=armv8.2-a+fp16+dotprod' \
       -Dplatforms=android -Dplatform-sdk-version=31 -Dandroid-stub=true -Dandroid-strict=false \
       -Dandroid-libbacktrace=disabled \
       -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
