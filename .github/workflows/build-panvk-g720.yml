@@ -77,7 +77,7 @@ jobs:
 
           ### Qué incluye esta versión
           - Fix `MEM_IMPORT` (`0x4080f` inner-shareable) que elimina `SHAREABILITY_FAULT (exception 0x88)` en Mali-G720 MediaTek (`coherency=0`).
-          - Flushes `CS_OP_FLUSH_CACHE2` deduplicados por cola activa, despertar instantáneo por `eventfd` (`0 ms / 1 ms`), `calls[16]` en stack y sincronización CSF conservadora.
+          - Fences KCPU `sync_file` bajo demanda (lazy), omisión de flushes L2 y `CS_QUEUE_KICK` en subcolas CSF inactivas, flushes `CS_OP_FLUSH_CACHE2` deduplicados por cola activa, despertar instantáneo por `eventfd` (`0 ms / 1 ms`) y `calls[16]` en stack.
           - Caché de shaders en disco verificada activa (`panvk: shader disk cache enabled`).
           - Compilación afinada para **8× Cortex-A725** (`-O3 -mcpu=cortex-a725+nosve -fno-semantic-interposition -Wl,-O3,--gc-sections,-Bsymbolic-functions`).
 

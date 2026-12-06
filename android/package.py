@@ -75,10 +75,11 @@ def main():
         'description': 'Unofficial AI-assisted personal test build based on JimVulkan/mali-panvk '
                        '(Mesa %s) for POCO X7 Pro (Dimensity 8400-Ultra / 8x Cortex-A725 / '
                        'Mali-G720 MC7, arch v12, coherency=0): inner-shareable MEM_IMPORT '
-                       '(0x4080f) fixing exception 0x88, deduplicated CSF L2 flushes, eventfd '
-                       'instant completion wakeup, stack submit calls, verified disk shader '
-                       'cache, and Cortex-A725 (-mcpu=cortex-a725+nosve) codegen. Personal '
-                       'troubleshooting build only — all credit to JimVulkan and Mesa/PanVK.' % mesa_version,
+                       '(0x4080f) fixing exception 0x88, lazy KCPU fences, idle-subqueue '
+                       'flush/kick skipping, deduplicated CSF L2 flushes, eventfd instant '
+                       'wakeup, stack submit calls, verified disk shader cache, and '
+                       'Cortex-A725 (-mcpu=cortex-a725+nosve) codegen. Personal troubleshooting '
+                       'build only — all credit to JimVulkan and Mesa/PanVK.' % mesa_version,
         'author': 'JimVulkan (personal AI-assisted patch by megabyte11)',
         'packageVersion': count,
         'vendor': 'Mesa',

@@ -8,7 +8,7 @@ Probado en un **POCO X7 Pro** (`rodin`, `mt6899`, 8× Cortex-A725 ARMv9.2-A, Mal
 
 - **Cambios respecto a `JimVulkan/mali-panvk`:**
   - `kbase_kmod.c`: `MEM_IMPORT` con flags `0x4080f` (`BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED`, con fallback seguro), eliminando `SHAREABILITY_FAULT (exception 0x88)` en dma-bufs compartidos.
-  - `kbase_kmod.c`: deduplicación de `CS_OP_FLUSH_CACHE2` por cola activa en cada `submit`, despertar instantáneo por `eventfd` (`wake_fd`) + polling `0 ms / 1 ms`, y watchdog de `STALL` (3 s) manteniendo sincronización CSF conservadora.
+  - `kbase_kmod.c`: deduplicación de `CS_OP_FLUSH_CACHE2` por cola activa, omisión de flushes L2 / escrituras / `CS_QUEUE_KICK` en subcolas CSF inactivas, fences KCPU `sync_file` bajo demanda (lazy), despertar instantáneo por `eventfd` (`wake_fd`) + polling `0 ms / 1 ms`, y watchdog de `STALL` (3 s).
   - `panvk_vX_gpu_queue.c`: almacenamiento `calls[16]` en stack para evitar `malloc/free` por envío.
   - `panvk_physical_device.c`: log de verificación de caché de shaders en disco (`panvk: shader disk cache enabled`).
   - `build.sh`: compilación `-O3 -mcpu=cortex-a725+nosve -fomit-frame-pointer -fno-semantic-interposition -ffunction-sections -fdata-sections` + `-Wl,-O3,--gc-sections,-Bsymbolic-functions` (SVE desactivado para no interferir con handlers `SIGSEGV` de emuladores).

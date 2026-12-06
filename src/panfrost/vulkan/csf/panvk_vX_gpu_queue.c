@@ -1659,19 +1659,13 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       return vk_queue_set_lost(&queue->vk, "kbase: the submission was refused");
    }
 
-   /* A sync file for what this submission signals, so exporting one (a present, a fence fd)
-    * hands the wait to whoever consumes it instead of blocking the CPU here. d may already be
-    * freed by the event thread: the handles come from the submit info. */
+   /* Record the CSF group+seq on signaled syncobjs so same-group waits stay on the GPU and
+    * kernel KCPU sync_file fences are only created lazily if actually exported (e.g. present). */
    if (vk_submit->signal_count) {
       uint32_t handles[vk_submit->signal_count];
       for (uint32_t i = 0; i < vk_submit->signal_count; i++)
          handles[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
       pan_kmod_kbase_sync_attach_csf(handles, vk_submit->signal_count, queue->kbase_group, seq);
-      const int fd = pan_kmod_kbase_csf_fence_fd(queue->kbase_group, seq);
-      if (fd >= 0) {
-         pan_kmod_kbase_sync_attach_fd(handles, vk_submit->signal_count, fd);
-         close(fd);
-      }
    }
 
    if (PANVK_DEBUG(SYNC) || PANVK_DEBUG(TRACE)) {
