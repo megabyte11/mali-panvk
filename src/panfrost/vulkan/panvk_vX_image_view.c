@@ -77,8 +77,11 @@ prepare_tex_descs(struct panvk_image_view *view)
       container_of(view->vk.image, struct panvk_image, vk);
    struct panvk_device *dev = to_panvk_device(view->vk.base.device);
 #if PAN_ARCH >= 9
-   bool has_storage = (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-                      !vk_format_is_compressed(view->vk.format);
+   bool has_storage =
+      (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+      (!image->meta_storage_only ||
+       (view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA)) &&
+      !vk_format_is_compressed(view->vk.format);
 #endif
 
    if (util_format_is_depth_or_stencil(view->pview.format)) {

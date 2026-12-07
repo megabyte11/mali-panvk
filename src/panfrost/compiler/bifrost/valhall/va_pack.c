@@ -1086,77 +1086,6 @@ va_pack_instr(const bi_instr *I, unsigned arch)
    return hex;
 }
 
-static unsigned
-va_instructions_in_block(bi_block *block)
-{
-   unsigned offset = 0;
-
-   bi_foreach_instr_in_block(block, _) {
-      offset++;
-   }
-
-   return offset;
-}
-
-/* Calculate branch_offset from a branch_target for a direct relative branch */
-
-static void
-va_lower_branch_target(bi_context *ctx, bi_block *start, bi_instr *I)
-{
-   /* Precondition: unlowered relative branch */
-   bi_block *target = I->branch_target;
-   assert(target != NULL);
-
-   /* Signed since we might jump backwards */
-   signed offset = 0;
-
-   /* Determine if the target block is strictly greater in source order */
-   bool forwards = target->index > start->index;
-
-   if (forwards) {
-      /* We have to jump through this block */
-      bi_foreach_instr_in_block_from(start, _, I) {
-         offset++;
-      }
-
-      /* We then need to jump over every following block until the target */
-      bi_foreach_block_from(ctx, start, blk) {
-         /* End just before the target */
-         if (blk == target)
-            break;
-
-         /* Count other blocks */
-         if (blk != start)
-            offset += va_instructions_in_block(blk);
-      }
-   } else {
-      /* Jump through the beginning of this block */
-      bi_foreach_instr_in_block_from_rev(start, ins, I) {
-         if (ins != I)
-            offset--;
-      }
-
-      /* Jump over preceding blocks up to and including the target to get to
-       * the beginning of the target */
-      bi_foreach_block_from_rev(ctx, start, blk) {
-         if (blk == start)
-            continue;
-
-         offset -= va_instructions_in_block(blk);
-
-         /* End just after the target */
-         if (blk == target)
-            break;
-      }
-   }
-
-   /* Offset is relative to the next instruction, so bias */
-   offset--;
-
-   /* Update the instruction */
-   I->branch_offset = offset;
-}
-
 /*
  * Late lowering to insert blend shader calls after BLEND instructions. Required
  * to support blend shaders, so this pass may be omitted if it is known that
@@ -1209,7 +1138,9 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
 {
    unsigned orig_size = emission->size;
 
+#ifndef NDEBUG
    va_validate(stderr, ctx);
+#endif
 
    /* Late lowering */
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend)
@@ -1217,8 +1148,15 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
 
    bool has_pool = false;
    unsigned num_instrs = 0;
+   uint32_t stack_block_start[256];
+   uint32_t *block_start =
+      ctx->num_blocks <= ARRAY_SIZE(stack_block_start)
+         ? stack_block_start
+         : malloc(ctx->num_blocks * sizeof(*block_start));
 
    bi_foreach_block(ctx, block) {
+      assert(block->index < ctx->num_blocks);
+      block_start[block->index] = num_instrs;
       bi_foreach_instr_in_block(block, I) {
          has_pool |= I->patch_imm_const_offset;
          num_instrs++;
@@ -1240,15 +1178,24 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
       }
    }
 
+   unsigned cur_idx = 0;
    bi_foreach_block(ctx, block) {
       bi_foreach_instr_in_block(block, I) {
-         if (I->op == BI_OPCODE_BRANCHZ_I16)
-            va_lower_branch_target(ctx, block, I);
+         if (I->op == BI_OPCODE_BRANCHZ_I16) {
+            assert(I->branch_target != NULL);
+            I->branch_offset =
+               (int32_t)block_start[I->branch_target->index] -
+               (int32_t)cur_idx - 1;
+         }
 
          uint64_t hex = va_pack_instr(I, ctx->arch);
          util_dynarray_append(emission, hex);
+         cur_idx++;
       }
    }
+
+   if (block_start != stack_block_start)
+      free(block_start);
 
    if (has_pool) {
       unsigned pad = (orig_size + pool_offset) - emission->size;

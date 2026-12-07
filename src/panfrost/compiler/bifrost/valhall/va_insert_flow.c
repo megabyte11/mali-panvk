@@ -96,8 +96,15 @@ bi_ld_vary_writes_hidden_register(const bi_instr *I)
    return (I->update == BI_UPDATE_STORE) || (I->update == BI_UPDATE_CLOBBER);
 }
 
-static bool
-bi_is_memory_access(const bi_instr *I)
+enum va_mem_access {
+   VA_MEM_NONE = 0,
+   VA_MEM_READ = 1 << 0,
+   VA_MEM_WRITE = 1 << 1,
+   VA_MEM_READ_WRITE = VA_MEM_READ | VA_MEM_WRITE,
+};
+
+static enum va_mem_access
+bi_memory_access_kind(const bi_instr *I)
 {
    /* Some instructions on the attribute unit are functionally
       a general memory load */
@@ -105,20 +112,21 @@ bi_is_memory_access(const bi_instr *I)
    case BI_OPCODE_LD_ATTR_TEX:
    case BI_OPCODE_LD_TEX:
    case BI_OPCODE_LD_TEX_IMM:
-      return true;
+      return VA_MEM_READ;
    default:
       break;
    }
 
    switch (bi_get_opcode_props(I)->message) {
    case BIFROST_MESSAGE_LOAD:
-   case BIFROST_MESSAGE_STORE:
       /* UBOs are read-only so there are no ordering constraints */
-      return I->seg != BI_SEG_UBO;
+      return I->seg != BI_SEG_UBO ? VA_MEM_READ : VA_MEM_NONE;
+   case BIFROST_MESSAGE_STORE:
+      return I->seg != BI_SEG_UBO ? VA_MEM_WRITE : VA_MEM_NONE;
    case BIFROST_MESSAGE_ATOMIC:
-      return true;
+      return VA_MEM_READ_WRITE;
    default:
-      return false;
+      return VA_MEM_NONE;
    }
 }
 
@@ -130,8 +138,11 @@ bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I)
    if (bi_get_opcode_props(I)->sr_write)
       st->write[I->slot] |= bi_write_mask(I);
 
-   if (bi_is_memory_access(I))
-      st->memory |= BITFIELD_BIT(I->slot);
+   const enum va_mem_access mem = bi_memory_access_kind(I);
+   if (mem & VA_MEM_WRITE)
+      st->memory_write |= BITFIELD_BIT(I->slot);
+   else if (mem & VA_MEM_READ)
+      st->memory_read |= BITFIELD_BIT(I->slot);
 
    if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING)
       st->varying |= BITFIELD_BIT(I->slot);
@@ -142,7 +153,8 @@ bi_pop_slot(struct bi_scoreboard_state *st, unsigned slot)
 {
    st->write[slot] = 0;
    st->varying &= ~BITFIELD_BIT(slot);
-   st->memory &= ~BITFIELD_BIT(slot);
+   st->memory_read &= ~BITFIELD_BIT(slot);
+   st->memory_write &= ~BITFIELD_BIT(slot);
 
    return BITFIELD_BIT(slot);
 }
@@ -182,9 +194,17 @@ bi_set_dependencies(bi_block *block, bi_instr *I,
          I->flow |= bi_pop_slot(st, slot);
    }
 
-   /* For now, serialize all memory access */
-   if (bi_is_memory_access(I)) {
-      u_foreach_bit(slot, st->memory)
+   /* Allow concurrent memory reads across slots 0/1/2 (RAR has no hazard),
+    * while strictly serializing RAW (read after write), WAR (write after read),
+    * and WAW (write after write). */
+   const enum va_mem_access mem = bi_memory_access_kind(I);
+   if (mem & VA_MEM_WRITE) {
+      uint8_t dep = st->memory_read | st->memory_write;
+      u_foreach_bit(slot, dep)
+         I->flow |= bi_pop_slot(st, slot);
+   } else if (mem & VA_MEM_READ) {
+      uint8_t dep = st->memory_write;
+      u_foreach_bit(slot, dep)
          I->flow |= bi_pop_slot(st, slot);
    }
 
@@ -207,8 +227,9 @@ bi_set_dependencies(bi_block *block, bi_instr *I,
     * debugging this pass with the BIFROST_MESA_DEBUG=nosb option.
     */
    if (I->op == BI_OPCODE_BARRIER || (bifrost_debug & BIFROST_DBG_NOSB)) {
+      const uint8_t all_nonreg = st->varying | st->memory_read | st->memory_write;
       for (unsigned i = 0; i < VA_NUM_GENERAL_SLOTS; ++i) {
-         if (st->write[i] || ((st->varying | st->memory) & BITFIELD_BIT(i)))
+         if (st->write[i] || (all_nonreg & BITFIELD_BIT(i)))
             I->flow |= bi_pop_slot(st, i);
       }
    }
@@ -222,11 +243,11 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
    /* pending_in[s] = sum { p in pred[s] } ( pending_out[p] ) */
    bi_foreach_predecessor(blk, pred) {
       for (unsigned i = 0; i < BI_NUM_SLOTS; ++i) {
-         blk->scoreboard_in.read[i] |= (*pred)->scoreboard_out.read[i];
          blk->scoreboard_in.write[i] |= (*pred)->scoreboard_out.write[i];
-         blk->scoreboard_in.varying |= (*pred)->scoreboard_out.varying;
-         blk->scoreboard_in.memory |= (*pred)->scoreboard_out.memory;
       }
+      blk->scoreboard_in.varying |= (*pred)->scoreboard_out.varying;
+      blk->scoreboard_in.memory_read |= (*pred)->scoreboard_out.memory_read;
+      blk->scoreboard_in.memory_write |= (*pred)->scoreboard_out.memory_write;
    }
 
    struct bi_scoreboard_state state = blk->scoreboard_in;

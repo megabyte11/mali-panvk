@@ -657,7 +657,7 @@ scratch_access_size_align_v11(uint8_t bytes, uint8_t bit_size,
          if (bytes_can_straddle_boundary(bytes, align_mul, align_off, 4))
             continue;
 
-         return size_align_for_bytes(1, bit_size, align_mul, align_off);
+         return size_align_for_bytes(2, bit_size, align_mul, align_off);
 
       case 3:
          /* No restrictions for store */

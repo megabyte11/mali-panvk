@@ -229,13 +229,17 @@ mmap_plane(struct panvk_image *img, uint8_t p, int prot,
    if (plane_ptrs[p])
       return VK_SUCCESS;
 
-   plane_ptrs[p] =
-      pan_kmod_bo_mmap(img->planes[p].mem->bo, prot, MAP_SHARED, NULL);
+   if (img->planes[p].mem->addr.host) {
+      plane_ptrs[p] = img->planes[p].mem->addr.host;
+   } else {
+      plane_ptrs[p] =
+         pan_kmod_bo_mmap(img->planes[p].mem->bo, prot, MAP_SHARED, NULL);
 
-   if (plane_ptrs[p] == MAP_FAILED) {
-      plane_ptrs[p] = NULL;
-      return panvk_errorf(img->vk.base.device, VK_ERROR_MEMORY_MAP_FAILED,
-                          "Failed to CPU map image");
+      if (plane_ptrs[p] == MAP_FAILED) {
+         plane_ptrs[p] = NULL;
+         return panvk_errorf(img->vk.base.device, VK_ERROR_MEMORY_MAP_FAILED,
+                             "Failed to CPU map image");
+      }
    }
 
    /* In case of a multi-planar and !disjoint image (or disjoint but with some
@@ -259,10 +263,13 @@ munmap_planes(struct panvk_image *img,
          continue;
 
       /* No need to call pan_kmod_flush_bo_map_syncs() even if we've written to
-       * the image. This will be done just before the next submit. */
-      ASSERTED int ret =
-         pan_kmod_bo_munmap(img->planes[i].mem->bo, plane_ptrs[i]);
-      assert(!ret);
+       * the image. This will be done just before the next submit. Skip unmap
+       * if we reused an existing vkMapMemory host mapping. */
+      if (plane_ptrs[i] != img->planes[i].mem->addr.host) {
+         ASSERTED int ret =
+            pan_kmod_bo_munmap(img->planes[i].mem->bo, plane_ptrs[i]);
+         assert(!ret);
+      }
 
       /* Make sure we reset all mapping entries pointing to the same virtual
        * address so we don't end up with double-munmap() cases. */
@@ -288,7 +295,7 @@ image_sync_subres(struct panvk_image *img, void *plane_cpu_ptr,
    const struct pan_image_slice_layout *slice_layout =
       &plane_layout->slices[subres->mipLevel];
    unsigned layer_count = vk_image_subresource_layer_count(&img->vk, subres);
-   uint32_t base = plane->mem_offset + slice_layout->offset_B;
+   uint64_t base = plane->mem_offset + slice_layout->offset_B;
 
    for (unsigned layer = 0; layer < layer_count; layer++) {
       unsigned img_layer = layer + subres->baseArrayLayer;
@@ -408,8 +415,8 @@ panvk_copy_image_to_image(struct panvk_image *dst,
    assert(dst_plane_idx < PANVK_MAX_PLANES);
    struct panvk_image_plane *src_plane = &src->planes[src_plane_idx];
    struct panvk_image_plane *dst_plane = &dst->planes[dst_plane_idx];
-   const struct pan_image_layout *src_plane_layout = &dst_plane->plane.layout;
-   const struct pan_image_layout *dst_plane_layout = &src_plane->plane.layout;
+   const struct pan_image_layout *src_plane_layout = &src_plane->plane.layout;
+   const struct pan_image_layout *dst_plane_layout = &dst_plane->plane.layout;
    const struct pan_image_slice_layout *src_slice_layout =
       &src_plane_layout->slices[src_subres.mipLevel];
    const struct pan_image_slice_layout *dst_slice_layout =
@@ -463,9 +470,9 @@ panvk_copy_image_to_image(struct panvk_image *dst,
       unsigned src_layer = layer + src_subres.baseArrayLayer;
       unsigned dst_layer = layer + dst_subres.baseArrayLayer;
       void *src_layer_ptr = src_base_ptr +
-         src_layer * src_slice_layout->tiled_or_linear.surface_stride_B;
+         src_layer * src_plane_layout->array_stride_B;
       void *dst_layer_ptr = dst_base_ptr +
-         dst_layer * dst_slice_layout->tiled_or_linear.surface_stride_B;
+         dst_layer * dst_plane_layout->array_stride_B;
 
       if (flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
          assert(src_slice_layout->size_B == dst_slice_layout->size_B);

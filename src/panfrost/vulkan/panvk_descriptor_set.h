@@ -68,6 +68,7 @@ struct panvk_descriptor_pool {
    struct panvk_priv_bo *desc_bo;
    /* Set if the pool was created with VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT. */
    uintptr_t host_only_mem;
+   uint64_t host_only_mem_size;
    struct util_vma_heap desc_heap;
 
    /* Initialize to ones */

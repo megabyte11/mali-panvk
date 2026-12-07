@@ -9,8 +9,14 @@
 #include "pan_tiling.h"
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
+#include "util/detect_arch.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+
+#if DETECT_ARCH_AARCH64
+#include <arm_neon.h>
+#endif
 
 /*
  * This file implements software encode/decode of u-interleaved textures.
@@ -139,6 +145,228 @@ pan_get_interleave_zs(enum pipe_format format, bool depth, bool stencil)
  * be unrolled), calculating the index within the tile and writing.
  */
 
+#if DETECT_ARCH_AARCH64
+/*
+ * AArch64 NEON fast paths for aligned 16x16 U-interleaved tiles.
+ * Each 4x4 subtile at (tx*4, ty*4) maps to 16 contiguous elements at offset
+ * (bit_duplication[ty << 2] ^ space_4[tx << 2]) within the 16x16 tile, turning
+ * scalar pixel-by-pixel scatter/gather into sequential cacheline bursts.
+ */
+static const uint8_t subtile_off_4x4[4][4] = {
+   {0, 16, 64, 80},
+   {48, 32, 112, 96},
+   {192, 208, 128, 144},
+   {240, 224, 176, 160},
+};
+
+static void
+pan_neon_tile_32bpp(uint8_t *dst, uint8_t *src, uint16_t sx, uint16_t sy,
+                    uint16_t w, uint16_t h, uint32_t dst_stride,
+                    uint32_t src_stride, bool is_store)
+{
+   uint8_t *tile_row = dst + ((sy >> 4) * dst_stride) + ((sx >> 4) * 1024u);
+
+   for (unsigned y = 0; y < h; y += 16, tile_row += dst_stride) {
+      uint8_t *tile = tile_row;
+      for (unsigned x = 0; x < w; x += 16, tile += 1024u) {
+         for (unsigned ty = 0; ty < 4; ty++) {
+            uint8_t *l0 = src + (y + ty * 4 + 0) * src_stride + x * 4;
+            uint8_t *l1 = l0 + src_stride;
+            uint8_t *l2 = l1 + src_stride;
+            uint8_t *l3 = l2 + src_stride;
+
+            for (unsigned tx = 0; tx < 4; tx++) {
+               uint32_t *t = (uint32_t *)(tile + (unsigned)subtile_off_4x4[ty][tx] * 4u);
+               uint32_t *p0 = (uint32_t *)(l0 + tx * 16u);
+               uint32_t *p1 = (uint32_t *)(l1 + tx * 16u);
+               uint32_t *p2 = (uint32_t *)(l2 + tx * 16u);
+               uint32_t *p3 = (uint32_t *)(l3 + tx * 16u);
+
+               if (is_store) {
+                  uint32x4_t r0 = vld1q_u32(p0);
+                  uint32x4_t r1 = vrev64q_u32(vld1q_u32(p1));
+                  uint32x4_t r2 = vld1q_u32(p2);
+                  uint32x4_t r3 = vrev64q_u32(vld1q_u32(p3));
+                  vst1q_u32(t + 0, vcombine_u32(vget_low_u32(r0), vget_low_u32(r1)));
+                  vst1q_u32(t + 4, vcombine_u32(vget_high_u32(r0), vget_high_u32(r1)));
+                  vst1q_u32(t + 8, vcombine_u32(vget_high_u32(r2), vget_high_u32(r3)));
+                  vst1q_u32(t + 12, vcombine_u32(vget_low_u32(r2), vget_low_u32(r3)));
+               } else {
+                  uint32x4_t q0 = vld1q_u32(t + 0);
+                  uint32x4_t q1 = vld1q_u32(t + 4);
+                  uint32x4_t q2 = vld1q_u32(t + 8);
+                  uint32x4_t q3 = vld1q_u32(t + 12);
+                  vst1q_u32(p0, vcombine_u32(vget_low_u32(q0), vget_low_u32(q1)));
+                  vst1q_u32(p1, vrev64q_u32(vcombine_u32(vget_high_u32(q0), vget_high_u32(q1))));
+                  vst1q_u32(p2, vcombine_u32(vget_low_u32(q3), vget_low_u32(q2)));
+                  vst1q_u32(p3, vrev64q_u32(vcombine_u32(vget_high_u32(q3), vget_high_u32(q2))));
+               }
+            }
+         }
+      }
+   }
+}
+
+static void
+pan_neon_tile_16bpp(uint8_t *dst, uint8_t *src, uint16_t sx, uint16_t sy,
+                    uint16_t w, uint16_t h, uint32_t dst_stride,
+                    uint32_t src_stride, bool is_store)
+{
+   uint8_t *tile_row = dst + ((sy >> 4) * dst_stride) + ((sx >> 4) * 512u);
+
+   for (unsigned y = 0; y < h; y += 16, tile_row += dst_stride) {
+      uint8_t *tile = tile_row;
+      for (unsigned x = 0; x < w; x += 16, tile += 512u) {
+         for (unsigned ty = 0; ty < 4; ty++) {
+            uint8_t *l0 = src + (y + ty * 4 + 0) * src_stride + x * 2;
+            uint8_t *l1 = l0 + src_stride;
+            uint8_t *l2 = l1 + src_stride;
+            uint8_t *l3 = l2 + src_stride;
+
+            for (unsigned tx = 0; tx < 4; tx++) {
+               uint32_t *t = (uint32_t *)(tile + (unsigned)subtile_off_4x4[ty][tx] * 2u);
+               uint16_t *p0 = (uint16_t *)(l0 + tx * 8u);
+               uint16_t *p1 = (uint16_t *)(l1 + tx * 8u);
+               uint16_t *p2 = (uint16_t *)(l2 + tx * 8u);
+               uint16_t *p3 = (uint16_t *)(l3 + tx * 8u);
+
+               if (is_store) {
+                  uint32x2_t r0 = vreinterpret_u32_u16(vld1_u16(p0));
+                  uint32x2_t r1 = vreinterpret_u32_u16(vrev32_u16(vld1_u16(p1)));
+                  uint32x2_t r2 = vreinterpret_u32_u16(vld1_u16(p2));
+                  uint32x2_t r3 = vreinterpret_u32_u16(vrev32_u16(vld1_u16(p3)));
+                  uint32x2x2_t z01 = vzip_u32(r0, r1);
+                  uint32x2x2_t z23 = vzip_u32(r2, r3);
+                  vst1q_u32(t + 0, vcombine_u32(z01.val[0], z01.val[1]));
+                  vst1q_u32(t + 4, vcombine_u32(z23.val[1], z23.val[0]));
+               } else {
+                  uint32x4_t q01 = vld1q_u32(t + 0);
+                  uint32x4_t q23 = vld1q_u32(t + 4);
+                  uint32x2x2_t u01 = vuzp_u32(vget_low_u32(q01), vget_high_u32(q01));
+                  uint32x2x2_t u23 = vuzp_u32(vget_high_u32(q23), vget_low_u32(q23));
+                  vst1_u16(p0, vreinterpret_u16_u32(u01.val[0]));
+                  vst1_u16(p1, vrev32_u16(vreinterpret_u16_u32(u01.val[1])));
+                  vst1_u16(p2, vreinterpret_u16_u32(u23.val[0]));
+                  vst1_u16(p3, vrev32_u16(vreinterpret_u16_u32(u23.val[1])));
+               }
+            }
+         }
+      }
+   }
+}
+
+static void
+pan_neon_tile_8bpp(uint8_t *dst, uint8_t *src, uint16_t sx, uint16_t sy,
+                   uint16_t w, uint16_t h, uint32_t dst_stride,
+                   uint32_t src_stride, bool is_store)
+{
+   static const uint8_t idx_store_arr[16] = {
+      0, 1, 5, 4, 2, 3, 7, 6, 10, 11, 15, 14, 8, 9, 13, 12,
+   };
+   static const uint8_t idx_load_arr[16] = {
+      0, 1, 4, 5, 3, 2, 7, 6, 12, 13, 8, 9, 15, 14, 11, 10,
+   };
+   const uint8x16_t idx = vld1q_u8(is_store ? idx_store_arr : idx_load_arr);
+   uint8_t *tile_row = dst + ((sy >> 4) * dst_stride) + ((sx >> 4) * 256u);
+
+   for (unsigned y = 0; y < h; y += 16, tile_row += dst_stride) {
+      uint8_t *tile = tile_row;
+      for (unsigned x = 0; x < w; x += 16, tile += 256u) {
+         for (unsigned ty = 0; ty < 4; ty++) {
+            uint8_t *l0 = src + (y + ty * 4 + 0) * src_stride + x;
+            uint8_t *l1 = l0 + src_stride;
+            uint8_t *l2 = l1 + src_stride;
+            uint8_t *l3 = l2 + src_stride;
+
+            for (unsigned tx = 0; tx < 4; tx++) {
+               uint8_t *t = tile + subtile_off_4x4[ty][tx];
+               uint8_t *p0 = l0 + tx * 4u;
+               uint8_t *p1 = l1 + tx * 4u;
+               uint8_t *p2 = l2 + tx * 4u;
+               uint8_t *p3 = l3 + tx * 4u;
+
+               if (is_store) {
+                  uint32_t w0, w1, w2, w3;
+                  memcpy(&w0, p0, 4);
+                  memcpy(&w1, p1, 4);
+                  memcpy(&w2, p2, 4);
+                  memcpy(&w3, p3, 4);
+                  uint32x4_t v = {w0, w1, w2, w3};
+                  vst1q_u8(t, vqtbl1q_u8(vreinterpretq_u8_u32(v), idx));
+               } else {
+                  uint32x4_t v = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(t), idx));
+                  uint32_t w0 = vgetq_lane_u32(v, 0);
+                  uint32_t w1 = vgetq_lane_u32(v, 1);
+                  uint32_t w2 = vgetq_lane_u32(v, 2);
+                  uint32_t w3 = vgetq_lane_u32(v, 3);
+                  memcpy(p0, &w0, 4);
+                  memcpy(p1, &w1, 4);
+                  memcpy(p2, &w2, 4);
+                  memcpy(p3, &w3, 4);
+               }
+            }
+         }
+      }
+   }
+}
+
+static void
+pan_neon_tile_64bpp(uint8_t *dst, uint8_t *src, uint16_t sx, uint16_t sy,
+                    uint16_t w, uint16_t h, uint32_t dst_stride,
+                    uint32_t src_stride, bool is_store)
+{
+   uint8_t *tile_row = dst + ((sy >> 4) * dst_stride) + ((sx >> 4) * 2048u);
+
+   for (unsigned y = 0; y < h; y += 16, tile_row += dst_stride) {
+      uint8_t *tile = tile_row;
+      for (unsigned x = 0; x < w; x += 16, tile += 2048u) {
+         for (unsigned ty = 0; ty < 4; ty++) {
+            uint8_t *l0 = src + (y + ty * 4 + 0) * src_stride + x * 8;
+            uint8_t *l1 = l0 + src_stride;
+            uint8_t *l2 = l1 + src_stride;
+            uint8_t *l3 = l2 + src_stride;
+
+            for (unsigned tx = 0; tx < 4; tx++) {
+               uint64_t *t = (uint64_t *)(tile + (unsigned)subtile_off_4x4[ty][tx] * 8u);
+               uint64_t *p0 = (uint64_t *)(l0 + tx * 32u);
+               uint64_t *p1 = (uint64_t *)(l1 + tx * 32u);
+               uint64_t *p2 = (uint64_t *)(l2 + tx * 32u);
+               uint64_t *p3 = (uint64_t *)(l3 + tx * 32u);
+
+               if (is_store) {
+                  uint64x2_t a0 = vld1q_u64(p0 + 0), b0 = vld1q_u64(p0 + 2);
+                  uint64x2_t a1 = vld1q_u64(p1 + 0), b1 = vld1q_u64(p1 + 2);
+                  uint64x2_t a2 = vld1q_u64(p2 + 0), b2 = vld1q_u64(p2 + 2);
+                  uint64x2_t a3 = vld1q_u64(p3 + 0), b3 = vld1q_u64(p3 + 2);
+                  vst1q_u64(t + 0, a0);
+                  vst1q_u64(t + 2, vextq_u64(a1, a1, 1));
+                  vst1q_u64(t + 4, b0);
+                  vst1q_u64(t + 6, vextq_u64(b1, b1, 1));
+                  vst1q_u64(t + 8, b2);
+                  vst1q_u64(t + 10, vextq_u64(b3, b3, 1));
+                  vst1q_u64(t + 12, a2);
+                  vst1q_u64(t + 14, vextq_u64(a3, a3, 1));
+               } else {
+                  uint64x2_t q0 = vld1q_u64(t + 0), q1 = vld1q_u64(t + 2);
+                  uint64x2_t q2 = vld1q_u64(t + 4), q3 = vld1q_u64(t + 6);
+                  uint64x2_t q4 = vld1q_u64(t + 8), q5 = vld1q_u64(t + 10);
+                  uint64x2_t q6 = vld1q_u64(t + 12), q7 = vld1q_u64(t + 14);
+                  vst1q_u64(p0 + 0, q0);
+                  vst1q_u64(p0 + 2, q2);
+                  vst1q_u64(p1 + 0, vextq_u64(q1, q1, 1));
+                  vst1q_u64(p1 + 2, vextq_u64(q3, q3, 1));
+                  vst1q_u64(p2 + 0, q6);
+                  vst1q_u64(p2 + 2, q4);
+                  vst1q_u64(p3 + 0, vextq_u64(q7, q7, 1));
+                  vst1q_u64(p3 + 2, vextq_u64(q5, q5, 1));
+               }
+            }
+         }
+      }
+   }
+}
+#endif /* DETECT_ARCH_AARCH64 */
+
 static ALWAYS_INLINE void
 pan_access_tiled_image_aligned(
    void *dst, void *src,
@@ -150,6 +378,23 @@ pan_access_tiled_image_aligned(
    enum pan_interleave_zs interleave,
    bool is_store)
 {
+#if DETECT_ARCH_AARCH64
+   if (interleave == PAN_INTERLEAVE_NONE && dst_pixel_size == src_pixel_size) {
+      if (dst_pixel_size == 4) {
+         pan_neon_tile_32bpp(dst, src, sx, sy, w, h, dst_stride, src_stride, is_store);
+         return;
+      } else if (dst_pixel_size == 2) {
+         pan_neon_tile_16bpp(dst, src, sx, sy, w, h, dst_stride, src_stride, is_store);
+         return;
+      } else if (dst_pixel_size == 1) {
+         pan_neon_tile_8bpp(dst, src, sx, sy, w, h, dst_stride, src_stride, is_store);
+         return;
+      } else if (dst_pixel_size == 8) {
+         pan_neon_tile_64bpp(dst, src, sx, sy, w, h, dst_stride, src_stride, is_store);
+         return;
+      }
+   }
+#endif
    uint8_t *dest_start = dst + ((sx >> 4) * PIXELS_PER_TILE * dst_pixel_size);
    for (int y = sy, src_y = 0; src_y < h; ++y, ++src_y) {
       uint8_t *dest = (uint8_t *)(dest_start + ((y >> 4) * dst_stride));

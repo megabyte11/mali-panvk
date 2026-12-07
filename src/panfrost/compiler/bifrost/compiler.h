@@ -963,7 +963,8 @@ struct bi_scoreboard_state {
 
    /* Nonregister dependencies present by a slot */
    uint8_t varying : BI_NUM_SLOTS;
-   uint8_t memory : BI_NUM_SLOTS;
+   uint8_t memory_read : BI_NUM_SLOTS;
+   uint8_t memory_write : BI_NUM_SLOTS;
 };
 
 typedef struct bi_block {

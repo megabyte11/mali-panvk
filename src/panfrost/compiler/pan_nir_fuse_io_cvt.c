@@ -109,7 +109,7 @@ fuse_io_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
     */
    if (nir_intrinsic_has_dest_type(intr)) {
       nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
-      nir_alu_type base_type = nir_get_glsl_base_type_for_nir_type(dest_type);
+      nir_alu_type base_type = nir_alu_type_get_base_type(dest_type);
       nir_intrinsic_set_dest_type(intr, nir_type_float | converted_bit_size);
 
       if (base_type != nir_type_float && is_varying) {

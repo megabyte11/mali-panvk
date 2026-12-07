@@ -53,6 +53,10 @@ struct panvk_image {
    /* If an image can track validity of CRC even when external access is
     * possible. */
    bool crc_safe_external;
+   /* True if VK_IMAGE_USAGE_STORAGE_BIT was added solely for vk_meta compute
+    * copies (app did not request STORAGE_BIT); user image views can skip
+    * allocating/emitting unused storage texture descriptors. */
+   bool meta_storage_only;
    /* A linear image of an emulated BC format that shaders sample (panvk_bc_emu.h): on the
     * device's list once bound, with the submission that last refreshed it. */
    struct {

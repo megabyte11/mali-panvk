@@ -606,6 +606,8 @@ panvk_image_post_mod_select_meta_adjustments(struct panvk_image *image)
    if ((image->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
        (aspects & VK_IMAGE_ASPECT_COLOR_BIT) &&
        !drm_is_afbc(image->vk.drm_format_mod)) {
+      if (!(image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+         image->meta_storage_only = true;
       image->vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
    }
 }
@@ -805,8 +807,11 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
    if (!image)
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   simple_mtx_init(&image->heap_payloads.lock, mtx_plain);
+
    result = panvk_image_init(image, pCreateInfo);
    if (result != VK_SUCCESS) {
+      simple_mtx_destroy(&image->heap_payloads.lock);
       vk_image_destroy(&dev->vk, pAllocator, &image->vk);
       return result;
    }
@@ -943,6 +948,7 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
       free(p->data);
    }
    util_dynarray_fini(&image->heap_payloads.entries);
+   simple_mtx_destroy(&image->heap_payloads.lock);
 
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }

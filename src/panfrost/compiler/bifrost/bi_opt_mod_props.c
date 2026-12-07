@@ -212,7 +212,9 @@ bi_opt_mod_prop_forward(bi_context *ctx)
 
          unsigned size = bi_get_opcode_props(I)->size;
 
-         bi_fuse_small_int_to_f32(ctx, I, mod);
+         if (s == 0 &&
+             (I->op == BI_OPCODE_S32_TO_F32 || I->op == BI_OPCODE_U32_TO_F32))
+            bi_fuse_small_int_to_f32(ctx, I, mod);
 
          if (bi_is_fabsneg(mod->op, size)) {
             if (mod->src[0].abs && !bi_takes_fabs(ctx->arch, I, mod->src[0], s))
@@ -233,7 +235,7 @@ bi_opt_mod_prop_forward(bi_context *ctx)
  * specialized transcendental sequences that set the clamp explicitly anyway */
 
 static bool
-bi_takes_clamp(bi_instr *I)
+bi_takes_clamp(unsigned arch, bi_instr *I)
 {
    switch (I->op) {
    case BI_OPCODE_FMA_RSCALE_F32:
@@ -241,8 +243,9 @@ bi_takes_clamp(bi_instr *I)
    case BI_OPCODE_FADD_RSCALE_F32:
       return false;
    case BI_OPCODE_FADD_V2F16:
-      /* Encoding restriction */
-      return !(I->src[0].abs && I->src[1].abs &&
+      /* Bifrost encoding restriction */
+      return arch >= 9 ||
+             !(I->src[0].abs && I->src[1].abs &&
                bi_is_word_equiv(I->src[0], I->src[1]));
    default:
       return bi_get_opcode_props(I)->clamp;
@@ -268,7 +271,7 @@ bi_optimizer_clamp(unsigned arch, bi_instr *I, bi_instr *use)
 {
    if (!bi_is_fclamp(use->op, bi_get_opcode_props(I)->size))
       return false;
-   if (!bi_takes_clamp(I))
+   if (!bi_takes_clamp(arch, I))
       return false;
 
    /* swizzle != H01 converts in valhall, check if it's available */

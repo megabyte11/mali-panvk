@@ -68,6 +68,19 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
 
    uint32_t offset_B = desc_offset + index * PANVK_DESCRIPTOR_SIZE;
 
+   /* On userspace cache-ops (ARM64 kbase), flushing disjoint ranges avoids
+    * DC CVAC across huge clean gaps in bindless / UPDATE_AFTER_BIND sets. */
+   if (set->pool && set->pool->desc_bo &&
+       set->descs.dirty_max > set->descs.dirty_min &&
+       pan_kmod_can_sync_bo_map_from_userland(
+          to_panvk_device(set->base.device)->kmod.dev)) {
+      const size_t new_end = offset_B + desc_size;
+      if (offset_B > set->descs.dirty_max + 512 ||
+          new_end + 512 < set->descs.dirty_min) {
+         panvk_per_arch(descriptor_set_flush)(set);
+      }
+   }
+
    memcpy((char *)set->descs.host + offset_B, desc_data, desc_size);
 
    set->descs.dirty_min = MIN2(set->descs.dirty_min, offset_B);
@@ -196,7 +209,7 @@ write_image_view_desc(struct panvk_descriptor_set *set,
                            type);
 #else
          write_nulldesc(set, binding, elem,
-                        get_sampler_subdesc_info(binding_layout->type, plane));
+                        get_tex_subdesc_info(binding_layout->type, plane));
 #endif
       }
       return;
@@ -421,6 +434,7 @@ panvk_init_pool_memory(struct panvk_device *device,
       /* A host-only pool has no bo backing it. */
       pool->desc_bo = NULL;
       pool->host_only_mem = (uintptr_t)pool_mem;
+      pool->host_only_mem_size = pool_size;
       util_vma_heap_init(&pool->desc_heap, pool->host_only_mem, pool_size);
    }
 
@@ -648,6 +662,11 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
          panvk_init_iub(set, b, variable_count);
    }
 
+   /* Flush immutable samplers / inline uniform block descriptors immediately
+    * so non-coherent GPUs (coherency=0) see them even if the set is bound
+    * without a subsequent vkUpdateDescriptorSets(). */
+   panvk_per_arch(descriptor_set_flush)(set);
+
    *out = set;
    return VK_SUCCESS;
 }
@@ -721,8 +740,34 @@ panvk_per_arch(ResetDescriptorPool)(VkDevice _device, VkDescriptorPool _pool,
 {
    VK_FROM_HANDLE(panvk_descriptor_pool, pool, _pool);
 
-   for (uint32_t i = 0; i < pool->max_sets; i++)
-      panvk_desc_pool_free_set(pool, &pool->sets[i]);
+   for (uint32_t i = 0; i < pool->max_sets; i++) {
+      if (BITSET_TEST(pool->free_sets, i))
+         continue;
+
+      struct panvk_descriptor_set *set = &pool->sets[i];
+      if (set->desc_count && pool->desc_bo)
+         panvk_address_binding_report(
+            to_panvk_device(pool->base.device), &set->base, set->descs.dev,
+            set->desc_count * PANVK_DESCRIPTOR_SIZE,
+            VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+
+      struct panvk_descriptor_set_layout *set_layout =
+         (struct panvk_descriptor_set_layout *)set->layout;
+      vk_descriptor_set_layout_unref(pool->base.device, &set_layout->vk);
+      vk_object_base_finish(&set->base);
+      set->layout = NULL;
+      set->desc_count = 0;
+   }
+
+   if (pool->desc_bo) {
+      util_vma_heap_finish(&pool->desc_heap);
+      util_vma_heap_init(&pool->desc_heap, pool->desc_bo->addr.dev,
+                         pan_kmod_bo_size(pool->desc_bo->bo));
+   } else if (pool->host_only_mem) {
+      util_vma_heap_finish(&pool->desc_heap);
+      util_vma_heap_init(&pool->desc_heap, pool->host_only_mem,
+                         pool->host_only_mem_size);
+   }
 
    BITSET_SET_COUNT(pool->free_sets, 0, pool->max_sets);
    return VK_SUCCESS;

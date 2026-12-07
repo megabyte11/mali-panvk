@@ -31,12 +31,12 @@ add_dep(struct sched_node *a, struct sched_node *b)
 }
 
 static struct dag *
-create_dag(bi_context *ctx, bi_block *block, void *memctx)
+create_dag(bi_context *ctx, bi_block *block, void *memctx,
+           struct sched_node **last_write)
 {
-   struct dag *dag = dag_create(ctx);
+   struct dag *dag = dag_create(memctx);
 
-   struct sched_node **last_write =
-      calloc(ctx->ssa_alloc, sizeof(struct sched_node *));
+   memset(last_write, 0, ctx->ssa_alloc * sizeof(struct sched_node *));
    struct sched_node *coverage = NULL;
    struct sched_node *preload = NULL;
 
@@ -158,8 +158,6 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
       }
    }
 
-   free(last_write);
-
    return dag;
 }
 
@@ -206,7 +204,7 @@ calculate_pressure_delta(bi_instr *I, BITSET_WORD *live)
  * heuristic: choose the instruction that has the best effect on liveness.
  */
 static struct sched_node *
-choose_instr(struct sched_ctx *s)
+choose_instr(struct sched_ctx *s, int32_t *out_delta)
 {
    int32_t min_delta = INT32_MAX;
    struct sched_node *best = NULL;
@@ -220,6 +218,7 @@ choose_instr(struct sched_ctx *s)
       }
    }
 
+   *out_delta = min_delta;
    return best;
 }
 
@@ -250,8 +249,9 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
    nr_ins = 0;
 
    while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node = choose_instr(s);
-      pressure += calculate_pressure_delta(node->instr, s->live);
+      int32_t delta = 0;
+      struct sched_node *node = choose_instr(s, &delta);
+      pressure += delta;
       max_pressure = MAX2(pressure, max_pressure);
       dag_prune_head(s->dag, &node->dag);
 
@@ -281,13 +281,26 @@ bi_pressure_schedule(bi_context *ctx)
    void *memctx = ralloc_context(ctx);
    BITSET_WORD *live =
       ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->ssa_alloc));
+   struct sched_node **last_write =
+      malloc(ctx->ssa_alloc * sizeof(struct sched_node *));
 
    bi_foreach_block(ctx, block) {
-      struct sched_ctx sctx = {.dag = create_dag(ctx, block, memctx),
+      unsigned sched_count = 0;
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op == BI_OPCODE_JUMP || bi_get_opcode_props(I)->branch)
+            break;
+         if (++sched_count > 2)
+            break;
+      }
+      if (sched_count <= 2)
+         continue;
+
+      struct sched_ctx sctx = {.dag = create_dag(ctx, block, memctx, last_write),
                                .live = live};
 
       pressure_schedule_block(ctx, block, &sctx);
    }
 
+   free(last_write);
    ralloc_free(memctx);
 }

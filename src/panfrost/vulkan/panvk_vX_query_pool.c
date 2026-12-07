@@ -268,83 +268,105 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
    if (vk_device_is_lost(&device->vk))
       return VK_ERROR_DEVICE_LOST;
 
+   if (queryCount == 0)
+      return VK_SUCCESS;
+
    VkResult status = VK_SUCCESS;
+   bool stack_avail[64];
+   bool *avail_arr =
+      queryCount <= ARRAY_SIZE(stack_avail) ? stack_avail : malloc(queryCount * sizeof(*avail_arr));
+   if (!avail_arr)
+      return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   bool any_write = false;
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query = firstQuery + i;
-
       bool available = panvk_query_is_available(pool, query);
 
       if (!available && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
          status = panvk_query_wait_for_available(device, pool, query);
-         if (status != VK_SUCCESS)
+         if (status != VK_SUCCESS) {
+            if (avail_arr != stack_avail)
+               free(avail_arr);
             return status;
-
+         }
          available = true;
       }
 
-      bool write_results = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
+      avail_arr[i] = available;
+      if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
+         any_write = true;
+      else
+         status = VK_NOT_READY;
+   }
+
+   /* Single batched cache invalidation covering ALL reports of ALL queries
+    * (fixes coherency=0 stale reads on multi-report queries and removes N-1
+    * DSB SY barriers). */
+   if (any_write) {
+      panvk_priv_mem_invalidate(
+         pool->mem, panvk_query_offset(pool, firstQuery),
+         (size_t)queryCount * pool->reports_per_query *
+            sizeof(struct panvk_query_report));
+      pan_kmod_flush_bo_map_syncs(device->kmod.dev);
+   }
+
+   const uint32_t avail_idx =
+      pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2
+      : pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
+         ? util_bitcount(pool->vk.pipeline_statistics)
+         : 1;
+
+   for (uint32_t i = 0; i < queryCount; i++) {
+      const uint32_t query = firstQuery + i;
+      const bool available = avail_arr[i];
+      const bool write_results = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
 
       assert(i * stride < dataSize);
       void *dst = (char *)pData + i * stride;
 
-      panvk_priv_mem_readback(pool->mem, panvk_query_offset(pool, query),
-                              struct panvk_query_report, src) {
+      if (write_results) {
+         const struct panvk_query_report *src =
+            (const struct panvk_query_report *)((const uint8_t *)panvk_priv_mem_host_addr(
+                                                   pool->mem) +
+                                                panvk_query_offset(pool, query));
          switch (pool->vk.query_type) {
-         case VK_QUERY_TYPE_OCCLUSION: {
-            if (write_results)
-               cpu_write_occlusion_query_result(dst, 0, flags, src,
-                                                pool->reports_per_query);
+         case VK_QUERY_TYPE_OCCLUSION:
+            cpu_write_occlusion_query_result(dst, 0, flags, src,
+                                             pool->reports_per_query);
             break;
-         }
 #if PAN_ARCH >= 10
-         case VK_QUERY_TYPE_TIMESTAMP: {
-            if (write_results)
-               cpu_write_timestamp_query_result(dst, 0, flags, src,
-                                                pool->reports_per_query);
+         case VK_QUERY_TYPE_TIMESTAMP:
+            cpu_write_timestamp_query_result(dst, 0, flags, src,
+                                             pool->reports_per_query);
             break;
-         }
-         case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
-            if (write_results)
-               cpu_write_query_result(dst, 0, flags, src[0].value);
+         case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+            cpu_write_query_result(dst, 0, flags, src[0].value);
             break;
-         }
 #else
-         case VK_QUERY_TYPE_TIMESTAMP: {
-            if (write_results)
-               cpu_write_query_result(dst, 0, flags, src[0].value);
+         case VK_QUERY_TYPE_TIMESTAMP:
+            cpu_write_query_result(dst, 0, flags, src[0].value);
             break;
-         }
 #endif
-         case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
-            if (write_results) {
-               cpu_write_query_result(dst, 0, flags, src[0].value);
-               cpu_write_query_result(dst, 1, flags, src[1].value);
-            }
+         case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+            cpu_write_query_result(dst, 0, flags, src[0].value);
+            cpu_write_query_result(dst, 1, flags, src[1].value);
             break;
-         }
-         case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
-            if (write_results) {
-               for (uint32_t r = 0; r < util_bitcount(pool->vk.pipeline_statistics); r++)
-                  cpu_write_query_result(dst, r, flags, src[r].value);
-            }
+         case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+            for (uint32_t r = 0; r < util_bitcount(pool->vk.pipeline_statistics); r++)
+               cpu_write_query_result(dst, r, flags, src[r].value);
             break;
-         }
          default:
             UNREACHABLE("Unsupported query type");
          }
       }
 
-      if (!write_results)
-         status = VK_NOT_READY;
-
-      const uint32_t avail_idx =
-         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2
-         : pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
-            ? util_bitcount(pool->vk.pipeline_statistics)
-            : 1;
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
          cpu_write_query_result(dst, avail_idx, flags, available);
    }
+
+   if (avail_arr != stack_avail)
+      free(avail_arr);
 
    return status;
 }

@@ -93,6 +93,8 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
          BITSET_TEST(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
       memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
              push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+   } else {
+      save_ctx->push_set0.desc_count = 0;
    }
 
    save_ctx->push_constants = cmdbuf->state.push_constants;
@@ -1011,11 +1013,27 @@ void
 panvk_per_arch(cmd_meta_resolve_attachments)(struct panvk_cmd_buffer *cmdbuf)
 {
    struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
-   bool needs_resolve = false;
-
    unsigned bound_atts = cmdbuf->state.gfx.render.bound_attachments;
    unsigned color_att_count =
       util_last_bit(bound_atts & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS);
+
+   /* Fast early-out before initializing ~700 B of attachment structs on
+    * non-MSAA / no-resolve render passes. */
+   bool needs_resolve =
+      cmdbuf->state.gfx.render.z_attachment.resolve.mode != VK_RESOLVE_MODE_NONE ||
+      cmdbuf->state.gfx.render.s_attachment.resolve.mode != VK_RESOLVE_MODE_NONE;
+   if (!needs_resolve) {
+      for (uint32_t i = 0; i < color_att_count; i++) {
+         if (cmdbuf->state.gfx.render.color_attachments.resolve[i].mode !=
+             VK_RESOLVE_MODE_NONE) {
+            needs_resolve = true;
+            break;
+         }
+      }
+   }
+   if (!needs_resolve)
+      return;
+
    VkRenderingAttachmentInfo color_atts[MAX_RTS];
    VkRenderingAttachmentFlagsInfoKHR color_att_flags[MAX_RTS];
    for (uint32_t i = 0; i < color_att_count; i++) {

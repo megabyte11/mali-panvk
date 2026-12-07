@@ -712,6 +712,8 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
 
    struct pan_ptr faus = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, sizeof(struct panvk_fb_sysvals), 16);
+   if (!faus.cpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    const struct panvk_fb_sysvals sysvals = {
       .render_area_px = fb->render_area_px,
       .clear_depth = load ? load->z.clear.depth : 0,

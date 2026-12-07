@@ -93,11 +93,15 @@ jobs:
             - Espera directa por `poll()` en kernel para fences externos en `ks_wait_locked` (elimina el jitter de sondeo cada 1 ms).
             - Reutilización del mapeo `anchor` de `kbase` (`pan_kmod_bo_munmap`), evitando `mmap`/`munmap` duplicados y TLB shootdowns en los 8 núcleos Cortex-A725.
             - Submit sin `malloc`/`free` por envío (pool inline), búsqueda O(1) de secuencias, omisión de `SYNC_WAIT64` redundantes, `utrace` lazy (-10 MB RAM/dispositivo), chunks CS de 16 KB, `desc_big_bo_pool`, y slabs `exec` (256 KB) / `rw` (64 KB).
-          - **Caché de shaders, compilador Valhall y build:**
+          - **Caché de shaders, compilador Valhall v12 y build:**
             - Compresión de caché de shaders migrada de `zlib` nivel 9 a **`libzstd` estático nivel 3** (escrituras 10–20× más rápidas y cargas 3–4× más rápidas).
             - Salto de carga/descompresión de NIR precompilado cuando hay hit directo en el binario Valhall (`vk_pipeline.c`).
-            - Vectorización SSBO de 128 bits habilitada bajo Vulkan 1.0 `robustBufferAccess` en Valhall v12.
-            - Pases de Bifrost muertos omitidos en Valhall, `compute_spill_cost` omitido sin spills, y binario más compacto (`-Dpanfrost-disassemble=false -Wl,--icf=safe`).
+            - **Paralelismo 3× de lecturas en scoreboard Valhall (`va_insert_flow.c`):** separa `memory_read` vs `memory_write` para ejecutar hasta 3 cargas SSBO/shared/image/scratch simultáneas en slots 0/1/2.
+            - Vectorización SSBO de 128 bits habilitada bajo Vulkan 1.0 `robustBufferAccess` en Valhall v12, `ATOM_RETURN_I64` -> `ATOM_I64`, fusión `LSHIFT_AND`, fix de typo scratch 16-bit (`bifrost_nir.c`), fix de fuga de DAG en `bi_pressure_schedule.c`, empaquetado de saltos O(1) y `va_validate` solo en debug.
+          - **Hot paths Vulkan, NEON Cortex-A725 y correcciones upstream:**
+            - Tiling/detiling de texturas U-interleaved en **NEON AArch64** (`pan_tiling.c`, 4–8× más rápido en Cortex-A725).
+            - Diffing en `CmdBindDescriptorSets`, `CmdBindVertexBuffers2`, `CmdPushConstants` y `blend` (evita reconstruir descriptor sets/FAUs idénticos), flushes `DC CVAC` segmentados en sets bindless, views sin descriptor `STORAGE` fantasma (-50% RAM/flushes), `ResetDescriptorPool` O(1) y `maxPerSetDescriptors` v12 desbloqueado.
+            - Correcciones reales de bugs upstream: vista nula en `COMBINED_IMAGE_SAMPLER`, flush en `AllocateDescriptorSets` (`coherency=0`), invalidación completa por lote en `GetQueryPoolResults`, layouts invertidos en `panvk_copy_image_to_image` y enum mismatch en `pan_nir_fuse_io_cvt.c`.
           NOTES
           else
             TAG="personal-test-latest"

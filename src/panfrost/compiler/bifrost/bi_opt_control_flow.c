@@ -108,8 +108,10 @@ try_remove_simple_block(bi_block *prev, bi_block *block, bi_block *next,
    bi_block *succ = block->successors[0];
 
    bi_instr *last_instr =
-      list_last_entry(&(pred->instructions), bi_instr, link);
-   bool last_instr_is_branch = bi_is_branch(last_instr);
+      list_is_empty(&(pred->instructions))
+         ? NULL
+         : list_last_entry(&(pred->instructions), bi_instr, link);
+   bool last_instr_is_branch = last_instr && bi_is_branch(last_instr);
 
    /* if 'succ' has already been seen, it means that the jump between 'block'
     * and 'succ' is a backward jump. This kind of jump can lead to issue
@@ -170,7 +172,7 @@ remove_branch_to_next_block(bi_context *ctx)
 {
    bi_block *block = NULL;
    bi_foreach_block(ctx, next) {
-      if (block != NULL) {
+      if (block != NULL && !list_is_empty(&(block->instructions))) {
          bi_instr *last_instr =
             list_last_entry(&(block->instructions), bi_instr, link);
          if (bi_num_successors(block) == 1 && last_instr &&

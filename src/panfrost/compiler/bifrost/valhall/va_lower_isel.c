@@ -109,6 +109,12 @@ lower(bi_builder *b, bi_instr *I)
 
       return NULL;
 
+   case BI_OPCODE_ATOM_RETURN_I64:
+      if (bi_is_null(I->dest[0]) && I->atom_opc != BI_ATOM_OPC_ACMPXCHG)
+         bi_set_opcode(I, BI_OPCODE_ATOM_I64);
+
+      return NULL;
+
    case BI_OPCODE_MUX_I32:
    case BI_OPCODE_MUX_V2I16:
       if (bi_can_replace_with_csel(I))

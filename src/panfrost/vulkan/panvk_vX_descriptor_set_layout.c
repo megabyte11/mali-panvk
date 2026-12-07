@@ -141,6 +141,7 @@ panvk_per_arch(CreateDescriptorSetLayout)(
 
    if (!vk_descriptor_set_layout_multizalloc(&device->vk, &ma, pCreateInfo)) {
       free(bindings);
+      free(sorted_binding_flags);
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 

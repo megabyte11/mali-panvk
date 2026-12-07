@@ -63,14 +63,10 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          repeat_faus[fau_idx++] = push_consts[w];
       assert(fau_idx <= shader->fau.total_count);
 
+      uint32_t *repeat_faus32 = (uint32_t *)repeat_faus;
       pan_fau_foreach_imm(fau, i) {
-         bool hi = (i & 1) != 0;
-         unsigned idx = i / 2;
-         assert(fau_idx <= idx && idx < shader->fau.total_count);
-
-         repeat_faus[idx] =
-            (repeat_faus[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
-            ((uint64_t)fau->words[i].constant << (32 * hi));
+         assert(fau_idx <= (i / 2) && (i / 2) < shader->fau.total_count);
+         repeat_faus32[i] = fau->words[i].constant;
       }
    }
 
@@ -114,6 +110,14 @@ panvk_per_arch(CmdPushConstants2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
+   uint8_t *data =
+      (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
+
+   if (memcmp(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size) == 0)
+      return;
+
+   memcpy(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
+
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
 
@@ -122,11 +126,6 @@ panvk_per_arch(CmdPushConstants2KHR)(
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
-
-   uint8_t *data =
-      (uint8_t *)cmdbuf->state.push_constants.data + pPushConstantsInfo->offset;
-
-   memcpy(data, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
 }
 
 #if PAN_ARCH >= 9
@@ -138,13 +137,17 @@ panvk_per_arch(CmdPushDataEXT)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
+   assert(pPushDataInfo->offset + pPushDataInfo->data.size <=
+          MAX_PUSH_CONSTANTS_SIZE);
+   uint8_t *dst =
+      (uint8_t *)cmdbuf->state.push_constants.data + pPushDataInfo->offset;
+   if (memcmp(dst, pPushDataInfo->data.address, pPushDataInfo->data.size) == 0)
+      return;
+
+   memcpy(dst, pPushDataInfo->data.address, pPushDataInfo->data.size);
+
    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
    gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
-
-   assert(pPushDataInfo->offset + pPushDataInfo->data.size <=
-          MAX_PUSH_CONSTANTS_SIZE);
-   memcpy((uint8_t *)cmdbuf->state.push_constants.data + pPushDataInfo->offset,
-          pPushDataInfo->data.address, pPushDataInfo->data.size);
 }
 #endif

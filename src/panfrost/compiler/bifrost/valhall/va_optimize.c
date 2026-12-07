@@ -245,10 +245,11 @@ va_fuse_cmp(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
    if (src0_ins->result_type != src1_ins->result_type)
       return false;
 
-   /* Ensure we really have a LSHIFT that we can remap (so without shift) */
+   /* Ensure we really have a LSHIFT that we can remap (so without shift/invert) */
    if (!va_remap_logical_to_logical_cmp(I->op, cmp_type) ||
        I->src[0].swizzle != BI_SWIZZLE_H01 ||
        I->src[1].swizzle != BI_SWIZZLE_H01 ||
+       I->src[0].neg || I->src[1].neg || I->not_result ||
        !bi_is_zero(I->src[2]))
       return false;
 
@@ -256,15 +257,17 @@ va_fuse_cmp(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
    bi_index src2;
 
    /* Try to fuse general case of LSHIFT_X_F32(FCMP_OR_F32(a, b, 0),
-    * FCMP_Y_F32(c, d, e), 0), otherwise try to fuse LSHIFT_OR_F32(FCMP_Y_F32(c,
-    * d, e), FCMP_OR_F32(a, b, 0), 0) */
+    * FCMP_Y_F32(c, d, e), 0), otherwise try to fuse commutative LSHIFT_OR /
+    * LSHIFT_AND with operands swapped. */
    if (va_cmp_can_fuse(src0_ins->op) &&
        !BITSET_TEST(multiple, src0_ins->dest[0].value) &&
        bi_is_zero(src0_ins->src[2])) {
       old_ins = src0_ins;
       src2 = src1_ins->dest[0];
    } else if ((I->op == BI_OPCODE_LSHIFT_OR_I32 ||
-               I->op == BI_OPCODE_LSHIFT_OR_V2I16) &&
+               I->op == BI_OPCODE_LSHIFT_OR_V2I16 ||
+               I->op == BI_OPCODE_LSHIFT_AND_I32 ||
+               I->op == BI_OPCODE_LSHIFT_AND_V2I16) &&
               va_cmp_can_fuse(src1_ins->op) &&
               !BITSET_TEST(multiple, src1_ins->dest[0].value) &&
               bi_is_zero(src1_ins->src[2])) {
@@ -349,18 +352,40 @@ va_propagate_replicate_wide(bi_context *ctx, bi_instr **lut, bi_instr *I)
 static void
 va_optimize_forward(bi_context *ctx)
 {
-   bool progress;
+   unsigned count = ctx->ssa_alloc;
+   bi_instr **lut = malloc(count * sizeof(*lut));
+   bi_instr **uses = malloc(count * sizeof(*uses));
+   BITSET_WORD *multiple = malloc(BITSET_BYTES(count));
 
+   if (!lut || !uses || !multiple)
+      goto out;
+
+   bool progress;
    do {
       progress = false;
 
-      unsigned count = ctx->ssa_alloc;
-      bi_instr **lut = rzalloc_array(ctx, bi_instr *, count);
-      bi_instr **uses = rzalloc_array(ctx, bi_instr *, count);
-      BITSET_WORD *multiple = BITSET_RZALLOC(ctx, count);
+      if (ctx->ssa_alloc > count) {
+         count = ctx->ssa_alloc;
+         bi_instr **new_lut = realloc(lut, count * sizeof(*lut));
+         bi_instr **new_uses = realloc(uses, count * sizeof(*uses));
+         BITSET_WORD *new_mult = realloc(multiple, BITSET_BYTES(count));
+         if (!new_lut || !new_uses || !new_mult) {
+            if (new_lut)
+               lut = new_lut;
+            if (new_uses)
+               uses = new_uses;
+            if (new_mult)
+               multiple = new_mult;
+            goto out;
+         }
+         lut = new_lut;
+         uses = new_uses;
+         multiple = new_mult;
+      }
 
-      if (!lut || !uses || !multiple)
-         goto out;
+      memset(lut, 0, count * sizeof(*lut));
+      memset(uses, 0, count * sizeof(*uses));
+      memset(multiple, 0, BITSET_BYTES(count));
 
       /* Record usage across blocks */
       bi_foreach_block(ctx, block) {
@@ -379,12 +404,12 @@ va_optimize_forward(bi_context *ctx)
          progress |= va_propagate_replicate_wide(ctx, lut, I);
          progress |= va_fuse_cmp(ctx, lut, multiple, I);
       }
-
-   out:
-      ralloc_free(uses);
-      ralloc_free(lut);
-      ralloc_free(multiple);
    } while (progress);
+
+out:
+   free(uses);
+   free(lut);
+   free(multiple);
 }
 
 void
