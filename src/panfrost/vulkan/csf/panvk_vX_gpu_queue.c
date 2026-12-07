@@ -1585,8 +1585,9 @@ panvk_kbase_emit_sync_catchup(struct panvk_device *dev,
    const struct drm_panthor_csif_info *csif_info =
       panthor_kmod_get_csif_props(dev->kmod.dev);
    struct cs_buffer root_cs = {
-      .cpu = (uint8_t *)panvk_priv_mem_host_addr(subq->sync_catchup.buf) +
-             slot_off,
+      .cpu = (uint64_t *)((uint8_t *)panvk_priv_mem_host_addr(
+                             subq->sync_catchup.buf) +
+                          slot_off),
       .gpu = panvk_priv_mem_dev_addr(subq->sync_catchup.buf) + slot_off,
       .capacity = 64 / sizeof(uint64_t),
    };
@@ -1598,16 +1599,14 @@ panvk_kbase_emit_sync_catchup(struct panvk_device *dev,
    struct cs_builder b;
    cs_builder_init(&b, &conf, root_cs);
    for (uint32_t k = 0; k < PANVK_SUBQUEUE_COUNT; k++) {
-      const uint64_t delta = subq->sync_catchup.deferred_seqno_delta[k];
+      uint64_t delta = subq->sync_catchup.deferred_seqno_delta[k];
       if (!delta)
          continue;
-      if (delta <= INT32_MAX) {
+      while (delta > 0) {
+         const int32_t step = (int32_t)MIN2(delta, (uint64_t)INT32_MAX);
          cs_add_imm64(&b, cs_progress_seqno_reg(&b, k),
-                      cs_progress_seqno_reg(&b, k), (int32_t)delta);
-      } else {
-         cs_move64_to(&b, cs_scratch_reg64(&b, 0), delta);
-         cs_add64(&b, cs_progress_seqno_reg(&b, k),
-                  cs_progress_seqno_reg(&b, k), cs_scratch_reg64(&b, 0));
+                      cs_progress_seqno_reg(&b, k), step);
+         delta -= (uint64_t)step;
       }
       subq->sync_catchup.deferred_seqno_delta[k] = 0;
    }
