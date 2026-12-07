@@ -52,8 +52,8 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
                                   &pool->big_bo_pool->free_bos, node) {
             const size_t picked_bo_sz = pan_kmod_bo_size(pooled_bo->bo);
-            /* check if we have any sufficient match */
-            if (picked_bo_sz >= bo_sz) {
+            /* check if we have a reasonably sized match (avoid over-flushing huge BOs) */
+            if (picked_bo_sz >= bo_sz && picked_bo_sz <= bo_sz * 2) {
                bo = pooled_bo;
                list_del(&bo->node);
                break;

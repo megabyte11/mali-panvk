@@ -652,6 +652,9 @@ bc_emu_refresh_image(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img)
 struct panvk_cmd_buffer *
 panvk_per_arch(bc_emu_refresh_begin)(struct panvk_device *dev)
 {
+   if (!panvk_bc_emu_supported(to_panvk_physical_device(dev->vk.physical)))
+      return NULL;
+
    struct panvk_bc_emu_state *st = &dev->bc_emu;
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    VkDevice h = panvk_device_to_handle(dev);

@@ -56,6 +56,14 @@ struct panvk_subqueue {
       struct panvk_priv_mem buf;
    } req_resource;
 
+   /* Ring of tiny catch-up CS slots used on kbase CSF to advance progress_seqno
+    * registers when this subqueue was skipped on earlier empty submissions. */
+   struct {
+      struct panvk_priv_mem buf;
+      uint32_t next_slot;
+      uint64_t deferred_seqno_delta[PANVK_SUBQUEUE_COUNT];
+   } sync_catchup;
+
    struct {
       struct pan_kmod_bo *bo;
       uint64_t size;
@@ -76,6 +84,16 @@ struct panvk_desc_ringbuf {
    } addr;
 };
 
+#define PANVK_KBASE_DONE_POOL_SIZE    32
+#define PANVK_KBASE_DONE_INLINE_SIGS  4
+
+struct panvk_kbase_csf_done_slot {
+   struct panvk_gpu_queue *queue;
+   int32_t in_use;
+   uint32_t nr_signals;
+   uint32_t signals[PANVK_KBASE_DONE_INLINE_SIGS];
+};
+
 struct panvk_gpu_queue {
    struct vk_queue vk;
 
@@ -85,6 +103,8 @@ struct panvk_gpu_queue {
    /* kbase (CSF UAPI 1.x): the queue group, and whether it reported a fault. */
    struct pan_kmod_kbase_csf_group *kbase_group;
    bool kbase_lost;
+   struct panvk_kbase_csf_done_slot kbase_done_pool[PANVK_KBASE_DONE_POOL_SIZE];
+   uint32_t kbase_done_next;
 
    struct panvk_tiler_heap tiler_heap;
    struct panvk_desc_ringbuf render_desc_ringbuf;

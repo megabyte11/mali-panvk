@@ -1269,8 +1269,10 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    VkSubpassResolvePerformanceQueryEXT *subpass_resolve_perf = vk_find_struct(
       pFormatProperties->pNext, SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT);
    if (subpass_resolve_perf) {
-      /* We always resolve in a separate command instead of in HW atm. */
-      subpass_resolve_perf->optimal = VK_FALSE;
+      /* Mali resolves MSAA color/depth-stencil attachments in tile memory. */
+      subpass_resolve_perf->optimal =
+         (tex & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                 VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
    }
 }
 

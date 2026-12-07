@@ -40,6 +40,7 @@ panvk_CreateCommandPool(VkDevice _device,
 
    panvk_bo_pool_init(&pool->cs_bo_pool);
    panvk_bo_pool_init(&pool->desc_bo_pool);
+   panvk_bo_pool_init(&pool->desc_big_bo_pool);
    panvk_bo_pool_init(&pool->varying_bo_pool);
    panvk_bo_pool_init(&pool->varying_big_bo_pool);
    panvk_bo_pool_init(&pool->tls_bo_pool);
@@ -63,6 +64,7 @@ panvk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
 
    panvk_bo_pool_cleanup(&pool->cs_bo_pool);
    panvk_bo_pool_cleanup(&pool->desc_bo_pool);
+   panvk_bo_pool_cleanup(&pool->desc_big_bo_pool);
    panvk_bo_pool_cleanup(&pool->varying_bo_pool);
    panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
    panvk_bo_pool_cleanup(&pool->tls_bo_pool);
@@ -86,6 +88,7 @@ panvk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
    const bool release_resources =
       (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != 0;
    if (release_resources) {
+      panvk_bo_pool_cleanup(&pool->desc_big_bo_pool);
       panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
       panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
    }

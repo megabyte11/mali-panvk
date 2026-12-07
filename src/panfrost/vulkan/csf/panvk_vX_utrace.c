@@ -171,12 +171,6 @@ panvk_utrace_capture_data(struct u_trace *ut, void *cs, void *dst_buffer,
                     cs_info->capture_data_wait_for_ts);
 }
 
-static uint32_t
-get_utrace_clone_mem_size()
-{
-   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
-}
-
 VkResult
 panvk_per_arch(utrace_context_init)(struct panvk_device *dev)
 {
@@ -187,21 +181,10 @@ panvk_per_arch(utrace_context_init)(struct panvk_device *dev)
                         panvk_utrace_capture_data, panvk_utrace_get_data,
                         panvk_utrace_delete_flush_data);
 
-   VkResult result = panvk_priv_bo_create(dev, get_utrace_clone_mem_size(), 0,
-                                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
-                                          &dev->utrace.copy_buf_heap_bo);
-   if (result != VK_SUCCESS) {
-      u_trace_context_fini(&dev->utrace.utctx);
-      return result;
-   }
-
+   /* Lazy-allocate copy_buf_heap_bo on first utrace buffer request (saves 10 MB/device
+    * when utrace is inactive). */
+   dev->utrace.copy_buf_heap_bo = NULL;
    simple_mtx_init(&dev->utrace.copy_buf_heap_lock, mtx_plain);
-
-   simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
-   util_vma_heap_init(&dev->utrace.copy_buf_heap,
-                      dev->utrace.copy_buf_heap_bo->addr.dev,
-                      dev->utrace.copy_buf_heap_bo->bo->size);
-   simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
 
    return VK_SUCCESS;
 }
@@ -211,11 +194,14 @@ panvk_per_arch(utrace_context_fini)(struct panvk_device *dev)
 {
    u_trace_context_fini(&dev->utrace.utctx);
 
-   simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
-   util_vma_heap_finish(&dev->utrace.copy_buf_heap);
-   simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+   if (dev->utrace.copy_buf_heap_bo) {
+      simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+      util_vma_heap_finish(&dev->utrace.copy_buf_heap);
+      simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
 
-   panvk_priv_bo_unref(dev->utrace.copy_buf_heap_bo);
+      panvk_priv_bo_unref(dev->utrace.copy_buf_heap_bo);
+      dev->utrace.copy_buf_heap_bo = NULL;
+   }
 
    simple_mtx_destroy(&dev->utrace.copy_buf_heap_lock);
 }

@@ -65,21 +65,44 @@ def main():
 
     commit = git('rev-parse', '--short', 'HEAD')
     count = git('rev-list', '--count', 'HEAD') or '1'
+    branch = os.environ.get('PANVK_CHANNEL') or git('rev-parse', '--abbrev-ref', 'HEAD')
+    is_beta = branch == 'beta'
     suffix = '-' + commit if commit else ''
+
+    if is_beta:
+        pkg_name = 'PanVK Mali-G720 POCO X7 Pro BETA (Mesa %s%s)' % (mesa_version, suffix)
+        zip_tag = 'g720beta'
+        desc = (
+            'Unofficial AI-assisted BETA test build based on JimVulkan/mali-panvk '
+            '(Mesa %s) for POCO X7 Pro (Dimensity 8400-Ultra / 8x Cortex-A725 / '
+            'Mali-G720 MC7, arch v12, coherency=0): full CSF pipeline overhaul '
+            '(deduped barrier FLUSH_CACHE2, removed duplicate end-of-cmdbuf L2 clean, '
+            'true idle-subqueue skipping with seqno catch-up, VS/FS desc dirty fix, '
+            'zero-malloc submit, async AcquireImageANDROID + direct poll sync wait, '
+            'kbase anchor mmap reuse, zstd disk shader cache, lazy NIR precomp skip '
+            'on cache hits, Valhall SSBO 128-bit vectorization, Cortex-A725 codegen). '
+            'Personal testing build — all credit to JimVulkan and Mesa/PanVK.' % mesa_version
+        )
+    else:
+        pkg_name = 'PanVK Mali-G720 POCO X7 Pro Fix (Mesa %s%s)' % (mesa_version, suffix)
+        zip_tag = 'g720fix'
+        desc = (
+            'Unofficial AI-assisted personal test build based on JimVulkan/mali-panvk '
+            '(Mesa %s) for POCO X7 Pro (Dimensity 8400-Ultra / 8x Cortex-A725 / '
+            'Mali-G720 MC7, arch v12, coherency=0): inner-shareable MEM_IMPORT '
+            '(0x4080f) fixing exception 0x88, lazy KCPU fences, idle-subqueue '
+            'flush/kick skipping, deduplicated CSF L2 flushes, eventfd instant '
+            'wakeup, stack submit calls, verified disk shader cache, and '
+            'Cortex-A725 (-mcpu=cortex-a725+nosve) codegen. Personal troubleshooting '
+            'build only — all credit to JimVulkan and Mesa/PanVK.' % mesa_version
+        )
 
     meta = {
         'schemaVersion': 1,
         # Launchers (Winlator, Bannerlator) install a driver into a directory named after this:
         # no path separators, or the install is left behind as "tmp".
-        'name': 'PanVK Mali-G720 POCO X7 Pro Fix (Mesa %s%s)' % (mesa_version, suffix),
-        'description': 'Unofficial AI-assisted personal test build based on JimVulkan/mali-panvk '
-                       '(Mesa %s) for POCO X7 Pro (Dimensity 8400-Ultra / 8x Cortex-A725 / '
-                       'Mali-G720 MC7, arch v12, coherency=0): inner-shareable MEM_IMPORT '
-                       '(0x4080f) fixing exception 0x88, lazy KCPU fences, idle-subqueue '
-                       'flush/kick skipping, deduplicated CSF L2 flushes, eventfd instant '
-                       'wakeup, stack submit calls, verified disk shader cache, and '
-                       'Cortex-A725 (-mcpu=cortex-a725+nosve) codegen. Personal troubleshooting '
-                       'build only — all credit to JimVulkan and Mesa/PanVK.' % mesa_version,
+        'name': pkg_name,
+        'description': desc,
         'author': 'JimVulkan (personal AI-assisted patch by megabyte11)',
         'packageVersion': count,
         'vendor': 'Mesa',
@@ -89,7 +112,7 @@ def main():
     }
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'mali-panvk-%s-g720fix%s.zip' % (mesa_version, suffix))
+    zip_path = os.path.join(out_dir, 'mali-panvk-%s-%s%s.zip' % (mesa_version, zip_tag, suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'libvulkan_panfrost.so')

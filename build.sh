@@ -104,8 +104,8 @@ pkg-config = 'pkg-config'
 [built-in options]
 c_args = ['-O3', $CPU_OPT_ARGS, '-fomit-frame-pointer', '-fno-semantic-interposition', '-ffunction-sections', '-fdata-sections']
 cpp_args = ['-O3', $CPU_OPT_ARGS, '-fomit-frame-pointer', '-fno-semantic-interposition', '-ffunction-sections', '-fdata-sections']
-c_link_args = ['-fuse-ld=lld', '-Wl,-O3,--gc-sections,-Bsymbolic-functions']
-cpp_link_args = ['-fuse-ld=lld', '-static-libstdc++', '-Wl,-O3,--gc-sections,-Bsymbolic-functions']
+c_link_args = ['-fuse-ld=lld', '-Wl,-O3,--gc-sections,-Bsymbolic-functions,--icf=safe']
+cpp_link_args = ['-fuse-ld=lld', '-static-libstdc++', '-Wl,-O3,--gc-sections,-Bsymbolic-functions,--icf=safe']
 
 [properties]
 # Keep the host's .pc files out of the cross build.
@@ -126,10 +126,14 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
       -Dxclipse-gralloc-deps="$GRALLOC_DEPS" \
       -Dmesa-clc=system -Dprecomp-compiler=system \
-      -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
+      -Dllvm=disabled -Dzstd=enabled -Dlmsensors=disabled -Dperfetto=false \
+      -Dpanfrost-disassemble=false -Dxmlconfig=disabled -Dvalgrind=disabled \
       -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
-      -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib \
-      -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static
+      -Dallow-fallback-for=libdrm,perfetto,zstd --force-fallback-for=libdrm,zlib,zstd \
+      -Dlibdrm:default_library=static -Dzlib:default_library=static \
+      -Dzstd:default_library=static -Dzstd:bin_programs=false -Dzstd:bin_tests=false \
+      -Dzstd:bin_contrib=false -Dzstd:legacy_level=0 -Dzstd:debug_level=0 \
+      -Dzstd:zlib=disabled -Dzstd:lzma=disabled -Dzstd:lz4=disabled -Dzstd:multi_thread=disabled
 else
    # An existing build directory follows GRALLOC too.
    meson configure "$BUILD" -Dxclipse-gralloc-deps="$GRALLOC_DEPS"

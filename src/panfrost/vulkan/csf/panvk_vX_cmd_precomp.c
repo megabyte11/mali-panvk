@@ -176,6 +176,11 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       return;
    }
 
+   /* Precompiled kernels overwrite compute staging registers (SRT/FAU/SPD/WG_SIZE). */
+   compute_state_set_dirty(cmdbuf, CS);
+   compute_state_set_dirty(cmdbuf, DESC_STATE);
+   compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+
    if (barrier & PANLIB_BARRIER_CSF_SYNC)
       panvk_per_arch(cmd_signal_barrier)(cmdbuf, PANVK_CSF_BARRIER_SYNC);
    else if (barrier & PANLIB_BARRIER_CSF_WAIT)

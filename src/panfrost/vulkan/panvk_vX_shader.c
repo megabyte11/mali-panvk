@@ -869,29 +869,50 @@ move_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+shader_has_dynamic_push_const(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+                !nir_src_is_const(intr->src[0]))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static void
 lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
 {
    /* Before we lower load_push_constant()s with a dynamic offset to global
-    * loads, we want to run a few optimization passes to get rid of offset
-    * calculation involving only constant values. */
+    * loads, run a few optimization passes to get rid of offset calculation
+    * involving only constant values. Skip this loop when all push-constant
+    * offsets are already constant. */
    bool progress = false;
-   do {
-      progress = false;
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_dce);
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
-      NIR_PASS(progress, nir, nir_opt_cse);
+   if (shader_has_dynamic_push_const(nir)) {
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_copy_prop);
+         NIR_PASS(progress, nir, nir_opt_remove_phis);
+         NIR_PASS(progress, nir, nir_opt_dce);
+         NIR_PASS(progress, nir, nir_opt_dead_cf);
+         NIR_PASS(progress, nir, nir_opt_cse);
 
-      nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 64,
-         .expensive_alu_ok = true,
-      };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
-   } while (progress);
+         nir_opt_peephole_select_options peephole_select_options = {
+            .limit = 64,
+            .expensive_alu_ok = true,
+         };
+         NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+      } while (progress);
+   }
 
    /* We always reserve the 4 blend constant words for fragment shaders,
     * because we don't know the blend configuration at this point, and
@@ -2262,7 +2283,15 @@ panvk_compile_shader(struct panvk_device *dev,
    nir_variable_mode robust_modes = 0;
    if (info->robustness->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
       robust_modes |= nir_var_mem_ubo;
-   if (panvk_ssbo_robustness(info->robustness) != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+   /* On Valhall (PAN_ARCH >= 9), software bounds checks for SSBOs already ran
+    * via nir_lower_robust_access and hardware LD_BUFFER performs native bounds
+    * checking. Only suppress SSBO load/store vectorization for robustness2
+    * (strict per-component OOB), allowing 128-bit vectorization under Vulkan 1.0
+    * robustBufferAccess. */
+   const VkPipelineRobustnessBufferBehaviorEXT ssbo_rob =
+      panvk_ssbo_robustness(info->robustness);
+   if (ssbo_rob == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT ||
+       (PAN_ARCH < 9 && ssbo_rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT))
       robust_modes |= nir_var_mem_ssbo;
 
    struct pan_compile_inputs inputs = {

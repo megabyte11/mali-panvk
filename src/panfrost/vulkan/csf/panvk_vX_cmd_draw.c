@@ -406,7 +406,6 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 
    vs_desc_state->driver_set.dev_addr = driver_set.gpu;
    vs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   gfx_state_set_dirty(cmdbuf, DESC_STATE);
    return VK_SUCCESS;
 }
 
@@ -555,7 +554,6 @@ prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
 
    fs_desc_state->driver_set.dev_addr = driver_set.gpu;
    fs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   gfx_state_set_dirty(cmdbuf, DESC_STATE);
    return VK_SUCCESS;
 }
 
@@ -1818,67 +1816,73 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
    invalidate_unselected_crc_rts(b, &fbd_info);
 
-   for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
-      struct pan_ptr ir_fbds =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
+   const bool needs_tiling =
+      cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf);
 
-      if (!ir_fbds.gpu)
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (needs_tiling) {
+      for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
+         struct pan_ptr ir_fbds =
+            panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
 
-      uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
-      const struct pan_fb_store *ir_store = ir_pass == PANVK_IR_LAST_PASS
-                                               ? &render->fb.store
-                                               : &render->fb.spill.store;
+         if (!ir_fbds.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+         uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
+         const struct pan_fb_store *ir_store = ir_pass == PANVK_IR_LAST_PASS
+                                                  ? &render->fb.store
+                                                  : &render->fb.spill.store;
 #if PAN_ARCH == 10
-      /* IR processes only part of the original render and cannot maintain
-       * the full-frame CRC table, so disable CRC and ETE in copied FBDs.
-       */
-      struct pan_fb_store ir_store_without_crc = *ir_store;
+         /* IR processes only part of the original render and cannot maintain
+          * the full-frame CRC table, so disable CRC and ETE in copied FBDs.
+          */
+         struct pan_fb_store ir_store_without_crc = *ir_store;
 
-      for (uint32_t rt = 0; rt < fbd_info.fb->rt_count; rt++)
-         ir_store_without_crc.rts[rt].crc_header_addr = 0;
+         for (uint32_t rt = 0; rt < fbd_info.fb->rt_count; rt++)
+            ir_store_without_crc.rts[rt].crc_header_addr = 0;
 
-      ir_store = &ir_store_without_crc;
+         ir_store = &ir_store_without_crc;
 #endif
-      for (uint32_t i = 0; i < enabled_layer_count; i++) {
-         uint32_t layer_idx = multiview ? u_bit_scan(&ir_view_mask_temp) : i;
-
-         fbd_info.layer = layer_idx;
-         tiler_ctx = get_tiler_context(cmdbuf, layer_idx);
          fbd_info.load = ir_pass == PANVK_IR_FIRST_PASS
                             ? &render->fb.load
                             : &render->fb.spill.load;
          fbd_info.store = ir_store;
 
-         VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
+         result = panvk_per_arch(cmd_get_frame_shaders)(
             cmdbuf, fbd_info.fb, fbd_info.load,
             ir_pass == PANVK_IR_LAST_PASS ? &render->fb.resolve : NULL,
             &fbd_info.frame_shaders);
          if (result != VK_SUCCESS)
             return result;
 
-         const struct pan_ptr fbd = pan_ptr_offset(ir_fbds, fbd_sz * i);
-         const struct pan_fb_descs fb_descs = {
+         for (uint32_t i = 0; i < enabled_layer_count; i++) {
+            uint32_t layer_idx = multiview ? u_bit_scan(&ir_view_mask_temp) : i;
+
+            fbd_info.layer = layer_idx;
+            tiler_ctx = get_tiler_context(cmdbuf, layer_idx);
+
+            const struct pan_ptr fbd = pan_ptr_offset(ir_fbds, fbd_sz * i);
+            const struct pan_fb_descs fb_descs = {
 #if PAN_ARCH <= 13
-            .fbd = fbd.cpu,
+               .fbd = fbd.cpu,
 #endif
-            .zs_crc = has_zs_crc_ext ? fbd.cpu + fb_sz : NULL,
-            .rts = has_zs_crc_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
-                                  : fbd.cpu + fb_sz,
-         };
-         ASSERTED uint32_t new_fbd_flags =
-            GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
+               .zs_crc = has_zs_crc_ext ? fbd.cpu + fb_sz : NULL,
+               .rts = has_zs_crc_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
+                                     : fbd.cpu + fb_sz,
+            };
+            ASSERTED uint32_t new_fbd_flags =
+               GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
 #if PAN_ARCH >= 14
-         init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
+            init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
 #endif
 
-         /* Make sure all FBDs have the same flags. */
-         assert(new_fbd_flags == fbd_flags);
-      }
+            /* Make sure all FBDs have the same flags. */
+            assert(new_fbd_flags == fbd_flags);
+         }
 
-      static_assert(ARRAY_SIZE(cmdbuf->state.gfx.render.ir.fbds) == PANVK_IR_PASS_COUNT,
-                    "ir.fbds array size must match PANVK_IR_PASS_COUNT");
-      cmdbuf->state.gfx.render.ir.fbds[ir_pass] = ir_fbds.gpu;
+         static_assert(ARRAY_SIZE(cmdbuf->state.gfx.render.ir.fbds) == PANVK_IR_PASS_COUNT,
+                       "ir.fbds array size must match PANVK_IR_PASS_COUNT");
+         cmdbuf->state.gfx.render.ir.fbds[ir_pass] = ir_fbds.gpu;
+      }
    }
 
    /* Incremental-rendering loop might set fbd_info.load/store to spill nodes.
@@ -2219,8 +2223,26 @@ static void
 vt_sr_move64(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
              unsigned sr, uint64_t val)
 {
-   vt_sr_move32(cmdbuf, b, sr, (uint32_t)val);
-   vt_sr_move32(cmdbuf, b, sr + 1, (uint32_t)(val >> 32));
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const uint32_t lo = (uint32_t)val;
+   const uint32_t hi = (uint32_t)(val >> 32);
+   const bool lo_hit =
+      (gfx->idvs_sr_valid & BITFIELD64_BIT(sr)) && gfx->idvs_sr[sr] == lo;
+   const bool hi_hit =
+      (gfx->idvs_sr_valid & BITFIELD64_BIT(sr + 1)) && gfx->idvs_sr[sr + 1] == hi;
+
+   if (!lo_hit && !hi_hit && (val >> 48) == 0) {
+      cs_move48_to(b, cs_reg64(b, sr), val);
+      gfx->idvs_sr[sr] = lo;
+      gfx->idvs_sr[sr + 1] = hi;
+      gfx->idvs_sr_valid |= BITFIELD64_BIT(sr) | BITFIELD64_BIT(sr + 1);
+      return;
+   }
+
+   if (!lo_hit)
+      vt_sr_move32(cmdbuf, b, sr, lo);
+   if (!hi_hit)
+      vt_sr_move32(cmdbuf, b, sr + 1, hi);
 }
 
 static VkResult
@@ -2762,13 +2784,13 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static void
-prepare_index_buffer(struct cs_builder *b,
+prepare_index_buffer(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                      const struct panvk_draw_info *draw)
 {
    if (draw->index.index_size) {
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_BUFFER_SIZE),
+      vt_sr_move32(cmdbuf, b, cs_sr_reg32(b, IDVS, INDEX_BUFFER_SIZE).reg,
                    draw->index.buffer_size);
-      cs_move64_to(b, cs_sr_reg64(b, IDVS, INDEX_BUFFER),
+      vt_sr_move64(cmdbuf, b, cs_sr_reg64(b, IDVS, INDEX_BUFFER).reg,
                    draw->index.buffer_dev_addr);
    }
 }
@@ -2943,7 +2965,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
    prepare_fs(cmdbuf, fs);
 
    cs_update_vt_ctx(b) {
-      prepare_index_buffer(b, draw);
+      prepare_index_buffer(cmdbuf, b, draw);
 
       set_tiler_idvs_flags(b, cmdbuf, draw);
 
@@ -5003,6 +5025,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+   if (resuming)
+      cmdbuf->state.had_resumed_rp = true;
 
    panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
 
@@ -5504,13 +5528,14 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
                  "crc_addrs must be a multiple of four");
    struct cs_index addr_regs = cs_scratch_reg_tuple(b, 8, 8);
 
-   for (uint32_t base = 0; base < ARRAY_SIZE(crc_addrs); base += 4) {
-      for (uint32_t i = 0; i < 4; i++) {
+   for (uint32_t base = 0; base < crc_addr_count; base += 4) {
+      const uint32_t n = MIN2(4u, crc_addr_count - base);
+      for (uint32_t i = 0; i < n; i++) {
          cs_move64_to(b, cs_extract64(b, addr_regs, i * 2),
                       crc_addrs[base + i]);
       }
 
-      cs_store(b, addr_regs, cs_subqueue_ctx_reg(b), BITFIELD_MASK(8),
+      cs_store(b, addr_regs, cs_subqueue_ctx_reg(b), BITFIELD_MASK(n * 2),
                TILER_OOM_CTX_FIELD_OFFSET(crc_header_addrs) +
                   base * sizeof(crc_addrs[0]));
    }
@@ -5666,37 +5691,42 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
                               MAX_LAYERS_PER_TILER_DESC);
    }
 
-   /* Update the Tiler OOM context */
-   setup_tiler_oom_ctx(cmdbuf);
-
-   /* Enable the oom handler before waiting for the vertex/tiler work.
-    * At this point, the tiler oom context has been set up with the correct
-    * state for this renderpass, so it's safe to enable. */
    struct cs_index addr_reg = cs_scratch_reg64(b, 0);
    struct cs_index length_reg = cs_scratch_reg32(b, 2);
-   uint32_t handler_idx = calc_tiler_oom_handler_idx(cmdbuf);
-   uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
-                           handler_idx * dev->tiler_oom.handler_stride;
-   cs_move64_to(b, addr_reg, handler_addr);
-   cs_move32_to(b, length_reg, dev->tiler_oom.handler_stride);
-   cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
-                            length_reg);
+
+   if (needs_tiling) {
+      /* Update the Tiler OOM context */
+      setup_tiler_oom_ctx(cmdbuf);
+
+      /* Enable the oom handler before waiting for the vertex/tiler work.
+       * At this point, the tiler oom context has been set up with the correct
+       * state for this renderpass, so it's safe to enable. */
+      uint32_t handler_idx = calc_tiler_oom_handler_idx(cmdbuf);
+      uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
+                              handler_idx * dev->tiler_oom.handler_stride;
+      cs_move64_to(b, addr_reg, handler_addr);
+      cs_move32_to(b, length_reg, dev->tiler_oom.handler_stride);
+      cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
+                               length_reg);
+   }
 
    /* Wait for the tiling to be done before submitting the fragment job. */
    wait_finish_tiling(cmdbuf);
 
-   /* Disable the oom handler once the vertex/tiler work has finished.
-    * We need to disable the handler at this point as the vertex/tiler subqueue
-    * might continue on to the next renderpass and hit an out-of-memory
-    * exception prior to the fragment subqueue setting up the tiler oom context
-    * for the next renderpass.
-    * By disabling the handler here, any exception will be left pending until a
-    * new hander is registered, at which point the correct state has been set
-    * up. */
-   cs_move64_to(b, addr_reg, 0);
-   cs_move32_to(b, length_reg, 0);
-   cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
-                            length_reg);
+   if (needs_tiling) {
+      /* Disable the oom handler once the vertex/tiler work has finished.
+       * We need to disable the handler at this point as the vertex/tiler subqueue
+       * might continue on to the next renderpass and hit an out-of-memory
+       * exception prior to the fragment subqueue setting up the tiler oom context
+       * for the next renderpass.
+       * By disabling the handler here, any exception will be left pending until a
+       * new hander is registered, at which point the correct state has been set
+       * up. */
+      cs_move64_to(b, addr_reg, 0);
+      cs_move32_to(b, length_reg, 0);
+      cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
+                               length_reg);
+   }
 
    /* Applications tend to forget to describe subpass dependencies, especially
     * when it comes to write -> read dependencies on attachments. The
@@ -5705,6 +5735,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
     * v13+. We don't do that in panvk, but we provide a debug flag to help
     * identify those issues. */
    if (PANVK_DEBUG(IMPLICIT_OTHERS_INV)) {
+      cs_move32_to(b, length_reg, 0);
       cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, length_reg,
                       cs_defer(0x0, SB_ID(IMM_FLUSH)));
@@ -5986,7 +6017,9 @@ panvk_per_arch(CmdEndRendering2KHR)(
          flush_tiling(cmdbuf);
          issue_fragment_jobs(cmdbuf);
 
-         handle_deferred_queries(cmdbuf);
+         if (cmdbuf->state.contains_timestamp_queries ||
+             cmdbuf->state.had_resumed_rp)
+            handle_deferred_queries(cmdbuf);
       }
    } else if (!inherits_render_ctx(cmdbuf)) {
       /* If we're suspending the render pass and we didn't inherit the render

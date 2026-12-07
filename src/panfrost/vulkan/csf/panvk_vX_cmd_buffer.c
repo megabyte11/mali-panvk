@@ -30,6 +30,7 @@
 #include "panvk_priv_bo.h"
 #include "panvk_tracepoints.h"
 #include "panvk_utrace.h"
+#include "kmod/kbase_kmod.h"
 
 #include "pan_desc.h"
 #include "pan_encoder.h"
@@ -72,9 +73,12 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
  * points to 0.
  */
 static void
-flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
+flush_sync_points_masked(struct panvk_cmd_buffer *cmdbuf, uint8_t skip_mask)
 {
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+      if (skip_mask & BITFIELD_BIT(i))
+         continue;
+
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
 
       if (!cs_is_valid(b)) {
@@ -98,6 +102,12 @@ flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
       cmdbuf->state.cs[i].relative_sync_point = 0;
+}
+
+static void
+flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
+{
+   flush_sync_points_masked(cmdbuf, 0);
 }
 
 static void
@@ -131,8 +141,11 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue, bool idle)
     * command pool where they get recycled. If we don't clean dirty cache lines,
     * those cache lines might get evicted asynchronously and their content
     * pushed back to main memory after the CPU has written new stuff there.
-    * An idle subqueue wrote none of that memory (see EndCommandBuffer). */
-   if (!idle) {
+    * An idle subqueue wrote none of that memory (see EndCommandBuffer).
+    * On kbase CSF, pan_kmod_kbase_csf_submit() unconditionally executes the
+    * exact same L2+LSC CLEAN after CALL returns before signaling completion,
+    * so skip the duplicate per-cmdbuf clean here. */
+   if (!idle && !pan_kmod_kbase_is_csf(dev->kmod.dev)) {
       struct cs_index flush_id = cs_scratch_reg32(b, 0);
 
       panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
@@ -254,23 +267,37 @@ flush_cs_pool(struct panvk_cmd_buffer *cmdbuf)
    if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
       return;
 
+   uint32_t root_chunks = 0;
+   for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+      if (cmdbuf->state.cs[i].builder.root_chunk.buffer.gpu)
+         root_chunks++;
+   }
+
+   const bool no_overflow = cmdbuf->state.cs_alloc_count <= root_chunks;
+
    list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node) {
       const uint64_t bo_size = pan_kmod_bo_size(bo->bo);
-      uint64_t start = 0, end = bo_size;
 
-      for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
-         const struct cs_builder *b = &cmdbuf->state.cs[i].builder;
-         const uint64_t root = b->root_chunk.buffer.gpu;
+      if (no_overflow) {
+         for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+            const struct cs_builder *b = &cmdbuf->state.cs[i].builder;
+            const uint64_t root = b->root_chunk.buffer.gpu;
 
-         if (root >= bo->addr.dev && root < bo->addr.dev + bo_size) {
-            start = root - bo->addr.dev;
-            end = MIN2(start + (uint64_t)b->root_chunk.size * 8, bo_size);
-            break;
+            if (root >= bo->addr.dev && root < bo->addr.dev + bo_size &&
+                b->root_chunk.size > 0) {
+               const uint64_t start = root - bo->addr.dev;
+               const uint64_t len =
+                  MIN2((uint64_t)b->root_chunk.size * 8, bo_size - start);
+               panvk_priv_bo_flush(bo, start, len);
+            }
          }
+      } else {
+         const uint64_t flush_len =
+            bo == pool->transient_bo ? MIN2(pool->transient_offset, bo_size)
+                                     : bo_size;
+         if (flush_len > 0)
+            panvk_priv_bo_flush(bo, 0, flush_len);
       }
-
-      if (end > start)
-         panvk_priv_bo_flush(bo, start, end - start);
    }
 
    list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
@@ -281,36 +308,58 @@ VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
    /* A subqueue nothing was recorded on (typically compute in a graphics
     * command buffer) wrote no pool memory, so it can skip the end-of-CS
     * cache clean. Timestamp queries are signalled from the compute subqueue
     * by finish_queries(), keep the clean then.
     */
+   const bool may_have_ts_queries =
+      cmdbuf->state.contains_timestamp_queries || cmdbuf->state.had_resumed_rp;
    bool idle[ARRAY_SIZE(cmdbuf->state.cs)];
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
       idle[i] = cs_is_empty(&cmdbuf->state.cs[i].builder) &&
-                !(i == PANVK_QUERY_TS_INFO_SUBQUEUE &&
-                  cmdbuf->state.contains_timestamp_queries);
+                !(i == PANVK_QUERY_TS_INFO_SUBQUEUE && may_have_ts_queries);
    }
 
-   /* Finishing queries requires a barrier. We don't want to do that more
-    * often than necessary. At the end of a primary is usually enough.
-    * Additionally, simultaneous use secondaries also need to flush if they
-    * contain timestamp query writes to avoid adding the same node more than
-    * once into panvk_cs_subqueue_context::render.ts_chain. */
+   /* Finishing queries requires a barrier. Skip it completely when neither
+    * this command buffer nor any executed secondary / resumed render pass
+    * could have written a timestamp query. */
    const bool sim_use_sec_with_ts =
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
       (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
       cmdbuf->state.contains_timestamp_queries;
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   if ((cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        may_have_ts_queries) ||
        unlikely(sim_use_sec_with_ts))
       finish_queries(cmdbuf);
 
    emit_tls(cmdbuf);
-   flush_sync_points(cmdbuf);
+
+   /* On kbase CSF primary command buffers (without debug CS/TRACE), keep truly
+    * empty subqueues empty so pan_kmod_kbase_csf_submit() can skip their ring
+    * flushes, SYNC_ADD64, and CS_QUEUE_KICK ioctl. Any progress_seqno delta is
+    * accumulated on the queue and replayed when the subqueue next has work. */
+   uint8_t skipped = 0;
+   if (pan_kmod_kbase_is_csf(dev->kmod.dev) &&
+       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !PANVK_DEBUG(CS) && !PANVK_DEBUG(TRACE)) {
+      for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+         cmdbuf->state.end_sync_delta[i] =
+            cmdbuf->state.cs[i].relative_sync_point;
+         if (cs_is_empty(&cmdbuf->state.cs[i].builder))
+            skipped |= BITFIELD_BIT(i);
+      }
+   }
+   cmdbuf->state.skipped_subqueues = skipped;
+
+   flush_sync_points_masked(cmdbuf, skipped);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+      if (skipped & BITFIELD_BIT(i))
+         continue;
+
       struct cs_builder *b = &cmdbuf->state.cs[i].builder;
 
       if (!cs_is_valid(b)) {
@@ -330,7 +379,9 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 static void
 add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
                          VkPipelineStageFlags2 src_stages,
-                         VkPipelineStageFlags2 dst_stages)
+                         VkPipelineStageFlags2 dst_stages,
+                         uint32_t *out_src_subqueues,
+                         uint32_t *out_dst_subqueues)
 {
    /* convert stages to subqueues */
    uint32_t src_subqueues = 0;
@@ -342,6 +393,8 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
       if (dst_stages & subqueue_stages)
          dst_subqueues |= BITFIELD_BIT(i);
    }
+   *out_src_subqueues = src_subqueues;
+   *out_dst_subqueues = dst_subqueues;
 
    const bool dst_host = dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
 
@@ -441,27 +494,15 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
 }
 
 static void
-collect_cache_flush_info(enum panvk_subqueue_id subqueue,
-                         struct panvk_cache_flush_info *cache_flush,
-                         VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
-{
-   /* limit access to the subqueue and host */
-   const VkPipelineStageFlags2 subqueue_stages =
-      panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
-   src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
-   dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
-
-   add_memory_dependency(cache_flush, src_access, dst_access);
-}
-
-static void
 collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
                 struct panvk_sync_scope src, struct panvk_sync_scope dst,
                 struct panvk_cs_deps *deps)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_masks[PANVK_SUBQUEUE_COUNT] = {0};
-   add_execution_dependency(wait_masks, src.stages, dst.stages);
+   uint32_t src_subqueues = 0, dst_subqueues = 0;
+   add_execution_dependency(wait_masks, src.stages, dst.stages, &src_subqueues,
+                            &dst_subqueues);
 
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf)) {
       if (info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) {
@@ -492,6 +533,15 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
    }
 
+   /* FLUSH_CACHE2 is GPU-global across L2, LSC, and RO L1 caches. Only emit it
+    * on the subqueue(s) involved in this barrier (src subqueues when present,
+    * ordered after wait_sb_mask and before SYNC_ADD64; else dst subqueues for
+    * host-to-device barriers). This eliminates 2/3 of redundant barrier flushes
+    * and avoids waking idle subqueues (e.g. COMPUTE on graphics barriers).
+    * normalize_dependency() has already filtered src.access/dst.access to their
+    * respective stage masks. */
+   const uint32_t flush_subqueues = src_subqueues ? src_subqueues : dst_subqueues;
+
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       if (wait_masks[i] & BITFIELD_BIT(i)) {
          /* We need to self-wait for all previously submitted jobs, and given
@@ -501,7 +551,8 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->src[i].wait_sb_mask |= dev->csf.sb.all_iters_mask;
       }
 
-      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.access,
+      if (flush_subqueues & BITFIELD_BIT(i))
+         add_memory_dependency(&deps->src[i].cache_flush, src.access,
                                dst.access);
 
       deps->dst[i].wait_subqueue_mask |= wait_masks[i];
@@ -839,9 +890,11 @@ static struct cs_buffer
 alloc_cs_buffer(void *cookie)
 {
    struct panvk_cmd_buffer *cmdbuf = cookie;
-   const unsigned capacity = 64 * 1024 / sizeof(uint64_t);
+   const unsigned capacity = 16 * 1024 / sizeof(uint64_t);
 
    struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(cmdbuf, cs, capacity * 8, 64);
+   if (ptr.gpu)
+      cmdbuf->state.cs_alloc_count++;
 
    return (struct cs_buffer){
       .cpu = ptr.cpu,
@@ -1016,8 +1069,8 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool, NULL,
-                   &desc_pool_props);
+   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool,
+                   &pool->desc_big_bo_pool, &desc_pool_props);
 
    struct panvk_pool_properties tls_pool_props = {
       .create_flags =
@@ -1123,6 +1176,10 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
             break;
          }
       }
+
+      primary->state.contains_timestamp_queries |=
+         secondary->state.contains_timestamp_queries;
+      primary->state.had_resumed_rp |= secondary->state.had_resumed_rp;
 
       /* make sure the CS context is setup properly
        * to inherit the primary command buffer state

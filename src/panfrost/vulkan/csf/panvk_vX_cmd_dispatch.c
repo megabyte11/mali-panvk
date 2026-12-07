@@ -233,6 +233,16 @@ panvk_per_arch(cmd_dispatch_shader)(
 	    pan_shader_get_spd_addr(&cs->info,
 	                            panvk_priv_mem_dev_addr(cs->spd));
          cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_SPD), spd_addr);
+
+         struct mali_compute_size_workgroup_packed wg_size;
+         pan_pack(&wg_size, COMPUTE_SIZE_WORKGROUP, cfg) {
+            cfg.workgroup_size_x = cs->cs.local_size.x;
+            cfg.workgroup_size_y = cs->cs.local_size.y;
+            cfg.workgroup_size_z = cs->cs.local_size.z;
+            cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups;
+         }
+         cs_move32_to(b, cs_sr_reg32(b, COMPUTE, WG_SIZE),
+                      wg_size.opaque[0]);
       }
 
       cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_TSD), tsd);
@@ -240,16 +250,6 @@ panvk_per_arch(cmd_dispatch_shader)(
       /* Global attribute offset */
       cs_move32_to(b, cs_sr_reg32(b, COMPUTE, GLOBAL_ATTRIBUTE_OFFSET),
                    0);
-
-      struct mali_compute_size_workgroup_packed wg_size;
-      pan_pack(&wg_size, COMPUTE_SIZE_WORKGROUP, cfg) {
-         cfg.workgroup_size_x = cs->cs.local_size.x;
-         cfg.workgroup_size_y = cs->cs.local_size.y;
-         cfg.workgroup_size_z = cs->cs.local_size.z;
-         cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups;
-      }
-      cs_move32_to(b, cs_sr_reg32(b, COMPUTE, WG_SIZE),
-                   wg_size.opaque[0]);
 
       /* global_id and wg_id in NIR are expected to have base_workgroup_id added.
        * Because job offset doesn't apply to wg_id on Mali, we set this to 0.

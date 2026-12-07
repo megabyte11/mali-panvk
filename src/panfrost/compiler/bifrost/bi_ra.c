@@ -1445,6 +1445,7 @@ bi_register_allocate(bi_context *ctx)
    unsigned max_iters = 2000;
    /* Number of bytes of memory we've spilled into */
    unsigned spill_count = ctx->info.tls_size;
+   unsigned register_demand = 0;
 
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
@@ -1463,7 +1464,7 @@ bi_register_allocate(bi_context *ctx)
       if (verbose) {
          bi_print_shader(ctx, stderr);
       }
-      unsigned register_demand = bi_calc_register_demand(ctx);
+      register_demand = bi_calc_register_demand(ctx);
       if (register_demand > regs_to_use) {
          /* spill registers if we can */
          if (ctx->inputs->is_blend)
@@ -1498,9 +1499,10 @@ bi_register_allocate(bi_context *ctx)
    /* Try with reduced register pressure to improve thread count. Coalesced
     * collects are only worth it if they keep the thread count and do not
     * spill: fall back to the plain moves first at 32 registers, then at the
-    * full register file.
+    * full register file. Skip the 32-register attempts when SSA demand is
+    * already far above 32 registers (saves two wasted LCRA runs).
     */
-   if (ctx->arch >= 7) {
+   if (ctx->arch >= 7 && register_demand <= 40) {
       l = bi_allocate_registers(ctx, &success, false);
 
       if (!success && coalesce) {
@@ -1564,7 +1566,13 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
-   compute_spill_cost(ctx);
+   if (spill_count == 0) {
+      ctx->spills = 0;
+      ctx->fills = 0;
+      ctx->spill_cost = 0;
+   } else {
+      compute_spill_cost(ctx);
+   }
 
    assert(success);
    assert(l != NULL);

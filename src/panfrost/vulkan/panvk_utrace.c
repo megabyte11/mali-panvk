@@ -10,6 +10,7 @@
 #include "kmod/pan_kmod.h"
 #include "util/log.h"
 #include "util/timespec.h"
+#include "util/u_debug.h"
 #include "panvk_device.h"
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
@@ -31,6 +32,20 @@ panvk_utrace_create_buffer(struct u_trace_context *utctx, uint64_t size_B)
    const uint64_t alignment = 0x40;
 
    simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+   if (!dev->utrace.copy_buf_heap_bo) {
+      const uint32_t mem_size =
+         debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
+      VkResult result = panvk_priv_bo_create(
+         dev, mem_size, 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+         &dev->utrace.copy_buf_heap_bo);
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+         return NULL;
+      }
+      util_vma_heap_init(&dev->utrace.copy_buf_heap,
+                         dev->utrace.copy_buf_heap_bo->addr.dev,
+                         dev->utrace.copy_buf_heap_bo->bo->size);
+   }
    const uint64_t addr_dev =
       util_vma_heap_alloc(&dev->utrace.copy_buf_heap, size_B, alignment);
    simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);

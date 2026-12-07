@@ -4438,23 +4438,24 @@ bi_compile_variant_nir(nir_shader *nir,
       bi_analyze_helper_requirements(ctx);
    }
 
-   /* Fuse TEXC after analyzing helper requirements so the analysis
-    * doesn't have to know about dual textures */
-   if (likely(optimize)) {
-      bi_opt_fuse_dual_texture(ctx);
-   }
-
-   /* Lower FAU after fusing dual texture, because fusing dual texture
-    * creates new immediates that themselves may need lowering.
+   /* Fuse TEXC and lower FAU on Bifrost (arch <= 8). On Valhall (arch >= 9),
+    * TEXS_2D opcodes do not exist and FAU was already lowered + CSE/DCE'd above.
     */
    if (ctx->arch <= 8) {
-      bi_lower_fau(ctx);
-   }
+      if (likely(optimize)) {
+         bi_opt_fuse_dual_texture(ctx);
+      }
 
-   /* Lowering FAU can create redundant moves. Run CSE+DCE to clean up. */
-   if (likely(optimize)) {
-      bi_opt_cse(ctx);
-      bi_opt_dce(ctx, false);
+      /* Lower FAU after fusing dual texture, because fusing dual texture
+       * creates new immediates that themselves may need lowering.
+       */
+      bi_lower_fau(ctx);
+
+      /* Lowering FAU can create redundant moves. Run CSE+DCE to clean up. */
+      if (likely(optimize)) {
+         bi_opt_cse(ctx);
+         bi_opt_dce(ctx, false);
+      }
    }
 
    bi_validate(ctx, "Late lowering");

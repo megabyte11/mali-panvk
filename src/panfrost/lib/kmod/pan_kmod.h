@@ -130,6 +130,11 @@ enum pan_kmod_bo_flags {
     * the KMD to force non-coherent mappings on IO coherent setup.
     */
    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
+
+   /* Do not return an internal kbase anchor mapping from pan_kmod_bo_mmap()
+    * (needed when VK_EXT_map_memory_placed / UNMAP_RESERVE may overwrite the
+    * returned mapping with MAP_FIXED). */
+   PAN_KMOD_BO_FLAG_NO_ANCHOR_REUSE = BITFIELD_BIT(8),
 };
 
 /* Allowed group priority flags. */
@@ -492,6 +497,9 @@ struct pan_kmod_ops {
    /* Map the buffer object to device memory. */
    void *(*bo_mmap)(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr);
 
+   /* Optional: unmap a mapping obtained via bo_mmap (defaults to os_munmap). */
+   int (*bo_munmap)(struct pan_kmod_bo *bo, void *addr);
+
    /* Flush the pending BO map syncs. */
    int (*flush_bo_map_syncs)(struct pan_kmod_dev *dev);
 
@@ -747,6 +755,15 @@ pan_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
                 bo->size, prot, flags, strerror(errno));
 
    return host_addr;
+}
+
+static inline int
+pan_kmod_bo_munmap(struct pan_kmod_bo *bo, void *addr)
+{
+   if (bo->dev->ops->bo_munmap)
+      return bo->dev->ops->bo_munmap(bo, addr);
+
+   return os_munmap(addr, bo->size);
 }
 
 static inline bool

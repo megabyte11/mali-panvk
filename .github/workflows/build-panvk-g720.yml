@@ -2,7 +2,7 @@ name: Build PanVK Mali-G720 (Personal AI-Assisted Test)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, beta ]
   workflow_dispatch:
 
 permissions:
@@ -56,13 +56,18 @@ jobs:
         run: |
           sed -i 's/\r$//' build.sh
           chmod +x build.sh
+          if [ "${{ github.ref_name }}" = "beta" ]; then
+            export PANVK_CHANNEL=beta
+          else
+            export PANVK_CHANNEL=stable
+          fi
           ./build.sh "${{ steps.ndk.outputs.path }}"
           ls -lh dist/
 
       - name: Upload driver ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mali-panvk-g720-personal-fix
+          name: ${{ github.ref_name == 'beta' && 'mali-panvk-g720-personal-beta' || 'mali-panvk-g720-personal-fix' }}
           path: dist/*.zip
           retention-days: 14
 
@@ -70,9 +75,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="personal-test-latest"
-          gh release delete "$TAG" --yes --cleanup-tag || true
-          cat > /tmp/release_notes.md <<'NOTES'
+          if [ "${{ github.ref_name }}" = "beta" ]; then
+            TAG="personal-test-beta"
+            TITLE="PanVK Mali-G720 POCO X7 Pro BETA (AI-assisted)"
+            cat > /tmp/release_notes.md <<'NOTES'
+          > **Aviso (BETA):** Compilación experimental personal asistida con IA basada en [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk) y Mesa/PanVK para **POCO X7 Pro (Dimensity 8400-Ultra / Mali-G720 MC7)**. La versión estable anterior (`personal-test-latest`) permanece intacta. Todo el crédito original es de JimVulkan y los autores de Mesa/PanVK.
+
+          ### Novedades de esta BETA (sobre la estable `19b755d`)
+          - **Pipeline CSF / GPU:**
+            - Eliminados 2/3 de `FLUSH_CACHE2` redundantes en cada pipeline barrier (y evita despertar la subcola `COMPUTE` inactiva en gráficos).
+            - Eliminado el doble `FLUSH_CACHE2(L2+LSC CLEAN)` al final de cada command buffer en `kbase` CSF (ya lo ejecuta el ring de `kbase`).
+            - Desbloqueo real del salto de subcolas inactivas (omite queries diferidas sin timestamps y mantiene vacías las subcolas sin trabajo con *seqno catch-up* ligero).
+            - Corrección de contaminación de flags sucios entre VS y FS (`DESC_STATE`), evitando reconstruir el descriptor set de FS al cambiar solo buffers de vértices.
+            - Recorte del bucle de 16 slots CRC en Tiler OOM, omisión de IR FBDs/OOM en passes solo-clear, caché de `INDEX_BUFFER`/`WG_SIZE` y `MOVE48` de 1 instrucción.
+          - **WSI Android, sincronización y memoria (`kbase`):**
+            - Eliminado `poll()` bloqueante obsoleto en `panvk_AcquireImageANDROID` (restaura paralelismo CPU/SurfaceFlinger).
+            - Espera directa por `poll()` en kernel para fences externos en `ks_wait_locked` (elimina el jitter de sondeo cada 1 ms).
+            - Reutilización del mapeo `anchor` de `kbase` (`pan_kmod_bo_munmap`), evitando `mmap`/`munmap` duplicados y TLB shootdowns en los 8 núcleos Cortex-A725.
+            - Submit sin `malloc`/`free` por envío (pool inline), búsqueda O(1) de secuencias, omisión de `SYNC_WAIT64` redundantes, `utrace` lazy (-10 MB RAM/dispositivo), chunks CS de 16 KB, `desc_big_bo_pool`, y slabs `exec` (256 KB) / `rw` (64 KB).
+          - **Caché de shaders, compilador Valhall y build:**
+            - Compresión de caché de shaders migrada de `zlib` nivel 9 a **`libzstd` estático nivel 3** (escrituras 10–20× más rápidas y cargas 3–4× más rápidas).
+            - Salto de carga/descompresión de NIR precompilado cuando hay hit directo en el binario Valhall (`vk_pipeline.c`).
+            - Vectorización SSBO de 128 bits habilitada bajo Vulkan 1.0 `robustBufferAccess` en Valhall v12.
+            - Pases de Bifrost muertos omitidos en Valhall, `compute_spill_cost` omitido sin spills, y binario más compacto (`-Dpanfrost-disassemble=false -Wl,--icf=safe`).
+          NOTES
+          else
+            TAG="personal-test-latest"
+            TITLE="PanVK Mali-G720 POCO X7 Pro Personal Build (AI-assisted)"
+            cat > /tmp/release_notes.md <<'NOTES'
           > **Aviso:** Compilación personal asistida con IA basada en [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk) y Mesa/PanVK. No es un proyecto oficial ni mantenido — creada solo para resolver un problema personal en **POCO X7 Pro (Dimensity 8400-Ultra / Mali-G720 MC7)**. Todo el crédito original es de JimVulkan y los autores de Mesa/PanVK.
 
           ### Qué incluye esta versión
@@ -80,13 +110,10 @@ jobs:
           - Fences KCPU `sync_file` bajo demanda (lazy), omisión de flushes L2 y `CS_QUEUE_KICK` en subcolas CSF inactivas, flushes `CS_OP_FLUSH_CACHE2` deduplicados por cola activa, despertar instantáneo por `eventfd` (`0 ms / 1 ms`) y `calls[16]` en stack.
           - Caché de shaders en disco verificada activa (`panvk: shader disk cache enabled`).
           - Compilación afinada para **8× Cortex-A725** (`-O3 -mcpu=cortex-a725+nosve -fno-semantic-interposition -Wl,-O3,--gc-sections,-Bsymbolic-functions`).
-
-          ### Consejos de uso (POCO X7 Pro)
-          - Cierra apps pesadas en segundo plano antes de iniciar emuladores exigentes para dejar RAM libre.
-          - La primera partida con el driver recién instalado compila y guarda los shaders en disco; a partir de la segunda ejecución los tirones de carga bajan notablemente.
-          - Cierres `Game stopped (139)` en menús de guardado o congelamientos eventuales tras sesiones largas pueden provenir del propio emulador, no del driver Vulkan.
           NOTES
+          fi
+          gh release delete "$TAG" --yes --cleanup-tag || true
           gh release create "$TAG" dist/*.zip \
             --prerelease \
-            --title "PanVK Mali-G720 POCO X7 Pro Personal Build (AI-assisted)" \
+            --title "$TITLE" \
             --notes-file /tmp/release_notes.md

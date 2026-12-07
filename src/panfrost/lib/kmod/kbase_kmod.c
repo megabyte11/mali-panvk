@@ -740,11 +740,32 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 static void *
 kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
 {
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+
+   /* Non-exec SAME_VA allocations already have a permanent RW MAP_SHARED anchor mapping.
+    * Reuse it when the caller does not request MAP_FIXED/placed semantics, avoiding a second
+    * mmap()/munmap() pair and 8-core TLB shootdowns. Paired with kbase_kmod_bo_munmap(). */
+   if (!(bo->flags & PAN_KMOD_BO_FLAG_NO_ANCHOR_REUSE) && !kbase_bo->exec &&
+       kbase_bo->anchor && host_addr == NULL && !(flags & MAP_FIXED) &&
+       (prot == (PROT_READ | PROT_WRITE) || prot == PROT_READ))
+      return kbase_bo->anchor;
+
    /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
     * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
     * second CPU view of the same memory. */
-   const off_t offset = container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+   const off_t offset = kbase_bo->gpu_va;
    return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
+}
+
+static int
+kbase_kmod_bo_munmap(struct pan_kmod_bo *bo, void *addr)
+{
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+
+   if (!kbase_bo->exec && addr == kbase_bo->anchor)
+      return 0;
+
+   return os_munmap(addr, bo->size);
 }
 
 static int
@@ -1067,7 +1088,8 @@ ks_set(const uint32_t *handles, uint32_t count, uint8_t state)
       else
          ret = -EINVAL;
    }
-   pthread_cond_broadcast(&ks_cond);
+   if (state != KS_UNSIGNALED)
+      pthread_cond_broadcast(&ks_cond);
    pthread_mutex_unlock(&ks_lock);
    return ret;
 }
@@ -1215,6 +1237,8 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
    for (;;) {
       unsigned done = 0, first = UINT32_MAX;
       bool external = false;
+      bool internal_pending = false;
+      int ext_fd = -1;
       for (unsigned i = 0; i < n; i++) {
          struct ks_obj *o = ks_get(handles[i]);
          if (!o)
@@ -1223,12 +1247,17 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
             struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
             if (o->fd < 0 || poll(&pfd, 1, 0) > 0)
                ks_set_state(o, KS_SIGNALED, -1);
-            else
+            else {
                external = true;
+               if (ext_fd < 0)
+                  ext_fd = o->fd;
+            }
          }
          if (o->state == KS_SIGNALED || (available && o->state == KS_SUBMITTED)) {
             done++;
             first = MIN2(first, i);
+         } else if (!(o->state == KS_SUBMITTED && o->external)) {
+            internal_pending = true;
          }
       }
       if (all ? done == n : done > 0) {
@@ -1236,11 +1265,31 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
             *first_signaled = first == UINT32_MAX ? 0 : first;
          return 0;
       }
-      if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= ks_now())
+      const uint64_t now = ks_now();
+      if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= now)
          return -ETIME;
+      if (external && !internal_pending && ext_fd >= 0) {
+         /* Block directly in kernel poll() on the imported sync_file instead of a 1 ms
+          * timedwait loop, eliminating up to 1 ms of acquire-fence pacing jitter. */
+         const int dup_fd = dup(ext_fd);
+         if (dup_fd >= 0) {
+            int wait_ms = 100;
+            if (timeout_nsec != INT64_MAX) {
+               const uint64_t rem_ns = (uint64_t)timeout_nsec - now;
+               const uint64_t rem_ms = (rem_ns + 999999ull) / 1000000ull;
+               wait_ms = (int)MIN2(rem_ms, 100ull);
+            }
+            pthread_mutex_unlock(&ks_lock);
+            struct pollfd pfd = {.fd = dup_fd, .events = POLLIN};
+            poll(&pfd, 1, wait_ms);
+            close(dup_fd);
+            pthread_mutex_lock(&ks_lock);
+            continue;
+         }
+      }
       if (external) {
-         /* An imported sync file signals without telling anyone: look again in a millisecond. */
-         const uint64_t next = MIN2((uint64_t)timeout_nsec, ks_now() + 1000000ull);
+         /* Mixed internal + external wait: check again in a millisecond. */
+         const uint64_t next = MIN2((uint64_t)timeout_nsec, now + 1000000ull);
          const struct timespec ts = {.tv_sec = next / 1000000000ull, .tv_nsec = next % 1000000000ull};
          pthread_cond_timedwait(&ks_cond, &ks_lock, &ts);
       } else if (timeout_nsec == INT64_MAX) {
@@ -2464,6 +2513,32 @@ kbase_csf_collect(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_sub *out,
    return n;
 }
 
+static void
+kbase_csf_check_busy_locked(struct kbase_csf_dev *c, bool *out_busy,
+                            bool *out_ready, bool *out_stop)
+{
+   bool busy = false;
+   bool ready = false;
+   list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+      if (!g->nr_subs)
+         continue;
+      busy = true;
+      if (!ready) {
+         const struct kbase_csf_sub *s = &g->subs[g->first_sub];
+         bool done = true;
+         for (unsigned q = 0; q < g->nr_queues && done && !g->faulted; q++) {
+            if (s->mask & BITFIELD_BIT(q))
+               done = g->seqno[q * 8] >= s->target[q];
+         }
+         if (done)
+            ready = true;
+      }
+   }
+   *out_busy = busy;
+   *out_ready = ready;
+   *out_stop = c->stop && !busy;
+}
+
 static void *
 kbase_csf_thread(void *arg)
 {
@@ -2474,29 +2549,12 @@ kbase_csf_thread(void *arg)
    unsigned polls = 0;
    unsigned stall_polls = 0;
 
-   for (;;) {
-      pthread_mutex_lock(&c->lock);
-      bool busy = false;
-      bool ready = false;
-      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
-         if (!g->nr_subs)
-            continue;
-         busy = true;
-         if (!ready) {
-            const struct kbase_csf_sub *s = &g->subs[g->first_sub];
-            bool done = true;
-            for (unsigned q = 0; q < g->nr_queues && done && !g->faulted; q++) {
-               if (s->mask & BITFIELD_BIT(q))
-                  done = g->seqno[q * 8] >= s->target[q];
-            }
-            if (done)
-               ready = true;
-         }
-      }
-      const bool stop = c->stop && !busy;
-      pthread_mutex_unlock(&c->lock);
-      if (stop)
-         break;
+   bool busy = false, ready = false, stop = false;
+   pthread_mutex_lock(&c->lock);
+   kbase_csf_check_busy_locked(c, &busy, &ready, &stop);
+   pthread_mutex_unlock(&c->lock);
+
+   while (!stop) {
 
       /* The event is a wakeup, not the completion record: the seqnos are. Wake immediately on
        * idle->busy via wake_fd, skip sleeping when ready, and keep busy fallback tight (1 ms). */
@@ -2599,12 +2657,14 @@ kbase_csf_thread(void *arg)
                          g->handle, q, (uint64_t)g->seqno[q * 8],
                          ((volatile uint32_t *)&g->seqno[q * 8])[2]);
          }
-         for (unsigned i = 0; i < k; i++) {
-            fin_group[n + i] = g;
-            fin_ok[n + i] = !g->faulted;
-         }
-         n += k;
+      for (unsigned i = 0; i < k; i++) {
+         fin_group[n + i] = g;
+         fin_ok[n + i] = !g->faulted;
       }
+      n += k;
+      }
+      if (!n)
+         kbase_csf_check_busy_locked(c, &busy, &ready, &stop);
       pthread_mutex_unlock(&c->lock);
 
       for (unsigned i = 0; i < n; i++) {
@@ -2617,6 +2677,7 @@ kbase_csf_thread(void *arg)
          for (unsigned i = 0; i < n; i++)
             fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);
          pthread_cond_broadcast(&c->cond);
+         kbase_csf_check_busy_locked(c, &busy, &ready, &stop);
          pthread_mutex_unlock(&c->lock);
       }
    }
@@ -2879,11 +2940,15 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    /* The submission to wait for, if it is still pending: every queue it signals. */
    uint32_t wait_mask = 0;
    uint64_t wait_target[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
-   for (unsigned i = 0; wait_seq && i < g->nr_subs; i++) {
-      const struct kbase_csf_sub *ws = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
-      if (ws->seq == wait_seq) {
-         wait_mask = ws->mask;
-         memcpy(wait_target, ws->target, sizeof(wait_target));
+   if (wait_seq && g->nr_subs) {
+      const uint64_t base_seq = g->subs[g->first_sub].seq;
+      if (wait_seq >= base_seq && wait_seq - base_seq < g->nr_subs) {
+         const struct kbase_csf_sub *ws =
+            &g->subs[(g->first_sub + (unsigned)(wait_seq - base_seq)) % KBASE_CSF_MAX_SUBS];
+         if (ws->seq == wait_seq) {
+            wait_mask = ws->mask;
+            memcpy(wait_target, ws->target, sizeof(wait_target));
+         }
       }
    }
    pthread_mutex_unlock(&c->lock);
@@ -2904,14 +2969,22 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    if (!kick_mask && (!sub.mask || wait_mask))
       kick_mask = BITFIELD_BIT(ffs(req_mask) - 1);
 
-   /* Same-group semaphore waits, on the GPU: each kicked queue first waits until every queue of
-    * the waited submission has signaled. */
+   /* Same-group semaphore waits, on the GPU: each kicked queue first waits until every other
+    * queue of the waited submission has signaled. Skip self-wait (a ring is strictly FIFO)
+    * and queues whose seqno has already passed wait_target. */
    if (wait_mask) {
       u_foreach_bit(q, kick_mask) {
+         uint32_t q_waits = wait_mask & ~BITFIELD_BIT(q);
+         u_foreach_bit(w, q_waits) {
+            if (g->seqno[w * 8] >= wait_target[w])
+               q_waits &= ~BITFIELD_BIT(w);
+         }
+         if (!q_waits)
+            continue;
          struct kbase_csf_ring *r = &g->ring[q];
-         if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
+         if (!kbase_csf_ring_reserve(g, r, 3 * 8 * util_bitcount(q_waits)))
             return 0;
-         u_foreach_bit(w, wait_mask) {
+         u_foreach_bit(w, q_waits) {
             kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + w * 64)));
             kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (wait_target[w] - 1)));
             kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
@@ -3030,6 +3103,8 @@ pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *g, uint64_t seq, int64_
    return done;
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(kbase_fence_debug, "KBASE_FENCE_DEBUG", false)
+
 int
 pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
 {
@@ -3050,23 +3125,28 @@ pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
       c->kcpu_created = true;
    }
    /* Still pending? Then wait for every queue it signals to pass its target. */
-   for (unsigned i = 0; i < g->nr_subs; i++) {
-      const struct kbase_csf_sub *sub = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
-      if (sub->seq != seq)
-         continue;
-      u_foreach_bit(q, sub->mask) {
-         objs[nr_objs++] = (struct base_cqs_wait_operation_info){
-            .addr = g->seq_va + q * 64,
-            .val = sub->target[q] - 1,
-            .operation = 1,
-            .data_type = 1,
-         };
+   if (g->nr_subs) {
+      const uint64_t base_seq = g->subs[g->first_sub].seq;
+      if (seq >= base_seq && seq - base_seq < g->nr_subs) {
+         const struct kbase_csf_sub *sub =
+            &g->subs[(g->first_sub + (unsigned)(seq - base_seq)) % KBASE_CSF_MAX_SUBS];
+         if (sub->seq == seq) {
+            u_foreach_bit(q, sub->mask) {
+               objs[nr_objs++] = (struct base_cqs_wait_operation_info){
+                  .addr = g->seq_va + q * 64,
+                  .val = sub->target[q] - 1,
+                  .operation = 1,
+                  .data_type = 1,
+               };
+            }
+         }
       }
    }
    const uint8_t kcpu_id = c->kcpu_id;
    pthread_mutex_unlock(&c->lock);
+   const bool fence_dbg = debug_get_option_kbase_fence_debug();
    if (!nr_objs) {
-      if (getenv("KBASE_FENCE_DEBUG"))
+      if (fence_dbg)
          mesa_logi("kbase fence: seq %" PRIu64 " done already", seq);
       return -1; /* done already */
    }
@@ -3086,7 +3166,7 @@ pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
          return -1;
       }
    }
-   if (getenv("KBASE_FENCE_DEBUG"))
+   if (fence_dbg)
       mesa_logi("kbase fence: seq %" PRIu64 " objs %u fd %d", seq, nr_objs, fence.basep.fd);
    return fence.basep.fd;
 }
@@ -3127,6 +3207,7 @@ const struct pan_kmod_ops kbase_kmod_ops = {
    .bo_import = kbase_kmod_bo_import,
    .bo_export = kbase_kmod_bo_export,
    .bo_mmap = kbase_kmod_bo_mmap,
+   .bo_munmap = kbase_kmod_bo_munmap,
    .bo_wait = kbase_kmod_bo_wait,
    .vm_create = kbase_kmod_vm_create,
    .vm_destroy = kbase_kmod_vm_destroy,

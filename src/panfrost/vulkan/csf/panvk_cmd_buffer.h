@@ -565,7 +565,11 @@ struct panvk_cmd_buffer {
       struct panvk_push_constant_state push_constants;
       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
       struct panvk_tls_state tls;
+      uint32_t cs_alloc_count;
+      uint32_t end_sync_delta[PANVK_SUBQUEUE_COUNT];
+      uint8_t skipped_subqueues;
       bool contains_timestamp_queries;
+      bool had_resumed_rp;
       bool uses_poly_heap;
 
       struct panvk_cond_render_state cond_render;

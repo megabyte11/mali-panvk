@@ -1615,10 +1615,23 @@ vk_release_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_in
       vk_pipeline_stage_finish(device, &info->stages[i]);
 }
 
+static const VkPipelineShaderStageCreateInfo *
+vk_graphics_pipeline_find_stage_info(const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                                     mesa_shader_stage stage)
+{
+   const VkShaderStageFlagBits vk_stage = mesa_to_vk_shader_stage(stage);
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      if (pCreateInfo->pStages[i].stage == vk_stage)
+         return &pCreateInfo->pStages[i];
+   }
+   return NULL;
+}
+
 static VkResult
 vk_graphics_pipeline_compile_shaders(struct vk_device *device,
                                      struct vk_pipeline_cache *cache,
                                      VkPipelineCreateFlags2KHR pipeline_flags,
+                                     const VkGraphicsPipelineCreateInfo *pCreateInfo,
                                      struct vk_pipeline_layout *pipeline_layout,
                                      struct vk_graphics_pipeline_compile_info *compile_info,
                                      VkPipelineCreationFeedback *stage_feedbacks)
@@ -1764,6 +1777,31 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
       if (pipeline_flags &
           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
          return VK_PIPELINE_COMPILE_REQUIRED;
+
+      /* Lazily precompile/load NIR only on final binary cache miss when we do
+       * not need to retain precompiled shaders. */
+      for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
+         struct vk_pipeline_stage *stage = &compile_info->stages[i];
+         if (stage->precomp == NULL) {
+            const VkPipelineShaderStageCreateInfo *stage_info =
+               vk_graphics_pipeline_find_stage_info(pCreateInfo, stage->stage);
+            assert(stage_info != NULL);
+            result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+                                                   pCreateInfo->pNext,
+                                                   stage_info, stage);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+         if (stage->stage == MESA_SHADER_TESS_CTRL)
+            tcs_precomp = stage->precomp;
+         if (stage->stage == MESA_SHADER_TESS_EVAL)
+            tes_precomp = stage->precomp;
+      }
+
+      if (tcs_precomp != NULL && tes_precomp != NULL) {
+         tess_info = tcs_precomp->tess;
+         vk_pipeline_tess_info_merge(&tess_info, &tes_precomp->tess);
+      }
 
       struct vk_shader_compile_info infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
       for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
@@ -2132,7 +2170,11 @@ vk_create_graphics_pipeline(struct vk_device *device,
          stage_feedbacks[stage].flags |=
             VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
 
-         stage_feedbacks[stage].flags |= VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+         /* When precompiled NIR does not need to be retained (monolithic
+          * pipelines), defer precompilation until after the final binary cache
+          * lookup misses so warm cache hits avoid loading/decompressing NIR. */
+         if (!compile_info.retain_precomp)
+            continue;
 
          struct vk_pipeline_stage *pipeline_stage =
             &compile_info.stages[compile_info.stage_to_index[stage]];
@@ -2148,6 +2190,7 @@ vk_create_graphics_pipeline(struct vk_device *device,
 
       result = vk_graphics_pipeline_compile_shaders(device, cache,
                                                     pipeline_flags,
+                                                    pCreateInfo,
                                                     pipeline_layout,
                                                     &compile_info,
                                                     stage_feedbacks);
@@ -2408,6 +2451,8 @@ vk_get_compute_pipeline_compile_info(struct vk_pipeline_stage *stage,
 static VkResult
 vk_pipeline_compile_compute_stage(struct vk_device *device,
                                   struct vk_pipeline_cache *cache,
+                                  VkPipelineCreateFlags2KHR pipeline_flags,
+                                  const VkComputePipelineCreateInfo *pCreateInfo,
                                   struct vk_compute_pipeline *pipeline,
                                   struct vk_pipeline_layout *pipeline_layout,
                                   struct vk_pipeline_stage *stage,
@@ -2431,6 +2476,14 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
    if (pipeline->base.flags &
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
       return VK_PIPELINE_COMPILE_REQUIRED;
+
+   if (stage->precomp == NULL) {
+      result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+                                             pCreateInfo->pNext,
+                                             &pCreateInfo->stage, stage);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    const struct nir_shader_compiler_options *nir_options =
       ops->get_nir_options(device->physical, stage->stage,
@@ -2601,14 +2654,8 @@ vk_create_compute_pipeline(struct vk_device *device,
       if (result != VK_SUCCESS)
          goto fail_pipeline;
    } else {
-      result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
-                                             pCreateInfo->pNext,
-                                             &pCreateInfo->stage,
-                                             &stage);
-      if (result != VK_SUCCESS)
-         goto fail_pipeline;
-
-      result = vk_pipeline_compile_compute_stage(device, cache, pipeline,
+      result = vk_pipeline_compile_compute_stage(device, cache, pipeline_flags,
+                                                 pCreateInfo, pipeline,
                                                  pipeline_layout, &stage,
                                                  &cache_hit);
       if (result != VK_SUCCESS)

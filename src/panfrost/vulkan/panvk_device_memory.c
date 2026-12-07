@@ -116,6 +116,8 @@ panvk_AllocateMemory(VkDevice _device,
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
+      if (device->vk.enabled_extensions.EXT_map_memory_placed)
+         bo_flags |= PAN_KMOD_BO_FLAG_NO_ANCHOR_REUSE;
       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
                                   can_be_exported ? NULL : device->kmod.vm,
                                   pAllocateInfo->allocationSize, bo_flags);
@@ -261,11 +263,11 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
                             pan_kmod_bo_size(mem->bo));
 
       if (mem->debug.host_mapping)
-         os_munmap(mem->debug.host_mapping, pan_kmod_bo_size(mem->bo));
+         pan_kmod_bo_munmap(mem->bo, mem->debug.host_mapping);
    }
 
    if (mem->addr.host) {
-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
+      ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host);
       assert(!ret);
    }
 
@@ -375,7 +377,7 @@ panvk_UnmapMemory2KHR(VkDevice _device,
          return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                              "Failed to reserve VA on unmap.");
    } else {
-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
+      ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host);
       assert(!ret);
    }
 
