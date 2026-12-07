@@ -129,7 +129,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dllvm=disabled -Dzstd=enabled -Dlmsensors=disabled -Dperfetto=false \
       -Dpanfrost-disassemble=false -Dxmlconfig=disabled -Dvalgrind=disabled \
       -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
-      -Dallow-fallback-for=libdrm,perfetto,zstd --force-fallback-for=libdrm,zlib,zstd \
+      -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=libdrm,zlib,zstd \
       -Dlibdrm:default_library=static -Dzlib:default_library=static \
       -Dzstd:default_library=static -Dzstd:bin_programs=false -Dzstd:bin_tests=false \
       -Dzstd:bin_contrib=false -Dzstd:legacy_level=0 -Dzstd:debug_level=0 \
