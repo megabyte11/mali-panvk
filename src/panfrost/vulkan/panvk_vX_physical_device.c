@@ -1128,7 +1128,7 @@ panvk_per_arch(get_physical_device_properties)(
       .maxMultiviewViewCount = pan_max_multiview_view_count(PAN_ARCH),
       .maxMultiviewInstanceIndex = UINT32_MAX,
       .protectedNoFault = false,
-      .maxPerSetDescriptors = PAN_ARCH >= 9 ? MAX_DESCRIPTORS : UINT16_MAX,
+      .maxPerSetDescriptors = MAX_PER_SET_SAMPLERS,
       /* Our buffer size fields allow only this much */
       .maxMemoryAllocationSize = UINT32_MAX,
 
