@@ -240,6 +240,7 @@ struct panvk_cs_deps {
       bool conditional;
       enum mali_cs_condition cond;
       struct cs_index cond_value;
+      struct panvk_cache_flush_info cache_flush;
    } dst[PANVK_SUBQUEUE_COUNT];
 
    struct panvk_cs_crc_deps crc;

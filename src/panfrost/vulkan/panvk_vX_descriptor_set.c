@@ -755,8 +755,7 @@ panvk_per_arch(ResetDescriptorPool)(VkDevice _device, VkDescriptorPool _pool,
          (struct panvk_descriptor_set_layout *)set->layout;
       vk_descriptor_set_layout_unref(pool->base.device, &set_layout->vk);
       vk_object_base_finish(&set->base);
-      set->layout = NULL;
-      set->desc_count = 0;
+      memset(set, 0, sizeof(*set));
    }
 
    if (pool->desc_bo) {

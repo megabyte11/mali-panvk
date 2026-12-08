@@ -1268,7 +1268,7 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
       const uint64_t now = ks_now();
       if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= now)
          return -ETIME;
-      if (external && !internal_pending && ext_fd >= 0) {
+      if (external && !internal_pending && ext_fd >= 0 && (all || n == 1)) {
          /* Block directly in kernel poll() on the imported sync_file instead of a 1 ms
           * timedwait loop, eliminating up to 1 ms of acquire-fence pacing jitter. */
          const int dup_fd = dup(ext_fd);

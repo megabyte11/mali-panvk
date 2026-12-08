@@ -465,7 +465,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
                         subq->req_resource.cs_buffer_size);
 
    if (pan_kmod_kbase_is_csf(dev->kmod.dev)) {
-      alloc_info.size = PANVK_KBASE_DONE_POOL_SIZE * 64;
+      alloc_info.size = PANVK_KBASE_SYNC_CATCHUP_SLOTS * 64;
       alloc_info.alignment = 64;
       subq->sync_catchup.buf = panvk_pool_alloc_mem(mempool, alloc_info);
       if (!panvk_priv_mem_check_alloc(subq->sync_catchup.buf))
@@ -1565,9 +1565,11 @@ panvk_kbase_csf_done(void *data, bool ok)
 
 static bool
 panvk_kbase_emit_sync_catchup(struct panvk_device *dev,
+                              struct panvk_gpu_queue *queue,
                               struct panvk_subqueue *subq,
                               struct pan_kmod_kbase_cs_call *out_call,
-                              enum panvk_subqueue_id subqueue)
+                              enum panvk_subqueue_id subqueue,
+                              uint32_t *out_slot)
 {
    bool any = false;
    for (uint32_t k = 0; k < PANVK_SUBQUEUE_COUNT; k++) {
@@ -1580,7 +1582,12 @@ panvk_kbase_emit_sync_catchup(struct panvk_device *dev,
       return false;
 
    const uint32_t slot =
-      subq->sync_catchup.next_slot++ % PANVK_KBASE_DONE_POOL_SIZE;
+      subq->sync_catchup.next_slot++ % PANVK_KBASE_SYNC_CATCHUP_SLOTS;
+   if (subq->sync_catchup.slot_seq[slot]) {
+      pan_kmod_kbase_csf_wait(queue->kbase_group,
+                              subq->sync_catchup.slot_seq[slot], UINT64_MAX);
+      subq->sync_catchup.slot_seq[slot] = 0;
+   }
    const uint32_t slot_off = slot * 64;
    const struct drm_panthor_csif_info *csif_info =
       panthor_kmod_get_csif_props(dev->kmod.dev);
@@ -1621,6 +1628,7 @@ panvk_kbase_emit_sync_catchup(struct panvk_device *dev,
       .size = cs_size,
       .addr = root_cs.gpu,
    };
+   *out_slot = slot;
    return true;
 }
 
@@ -1759,6 +1767,10 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       }
    }
 
+   uint32_t catchup_start_slot[PANVK_SUBQUEUE_COUNT];
+   for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++)
+      catchup_start_slot[j] = queue->subqueues[j].sync_catchup.next_slot;
+
    for (uint32_t i = 0; i < nr_cmdbufs; i++) {
       struct panvk_cmd_buffer *cmdbuf = cmdbufs[i];
       for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
@@ -1766,8 +1778,9 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
          assert(cs_is_valid(b));
          if (cs_is_empty(b))
             continue;
-         if (panvk_kbase_emit_sync_catchup(dev, &queue->subqueues[j],
-                                           &calls[nr_calls], j))
+         uint32_t used_slot = 0;
+         if (panvk_kbase_emit_sync_catchup(dev, queue, &queue->subqueues[j],
+                                           &calls[nr_calls], j, &used_slot))
             nr_calls++;
          calls[nr_calls++] = (struct pan_kmod_kbase_cs_call){
             .queue = j,
@@ -1801,6 +1814,12 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       /* Signal anyway, so nothing waits forever on work that was never sent. */
       done_cb(done_data, false);
       return vk_queue_set_lost(&queue->vk, "kbase: the submission was refused");
+   }
+
+   for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+      struct panvk_subqueue *subq = &queue->subqueues[j];
+      for (uint32_t s = catchup_start_slot[j]; s != subq->sync_catchup.next_slot; s++)
+         subq->sync_catchup.slot_seq[s % PANVK_KBASE_SYNC_CATCHUP_SLOTS] = seq;
    }
 
    /* Record the CSF group+seq on signaled syncobjs so same-group waits stay on the GPU and

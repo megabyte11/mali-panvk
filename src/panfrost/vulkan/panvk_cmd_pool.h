@@ -22,6 +22,11 @@ struct panvk_cmd_pool {
    struct panvk_bo_pool tls_bo_pool;
    struct panvk_bo_pool tls_big_bo_pool;
    struct list_head push_sets;
+   /* High-water-mark auto-trim state across 7 BO pools. */
+   struct {
+      uint32_t cur[7], prev[7];
+      uint32_t resets;
+   } autotrim;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_cmd_pool, vk.base, VkCommandPool,

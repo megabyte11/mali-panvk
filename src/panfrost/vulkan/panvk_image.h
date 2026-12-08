@@ -60,6 +60,7 @@ struct panvk_image {
    /* A linear image of an emulated BC format that shaders sample (panvk_bc_emu.h): on the
     * device's list once bound, with the submission that last refreshed it. */
    struct {
+      bool no_raw;
       bool linear_sampled;
       bool listed;
       struct list_head link;

@@ -7,6 +7,7 @@
 #include "kmod/kbase_kmod.h"
 #include "panvk_bc_emu.h"
 #include "panvk_buffer.h"
+#include "panvk_cmd_alloc.h"
 #include "panvk_cmd_meta.h"
 #include "panvk_entrypoints.h"
 #include "panvk_meta.h"
@@ -475,9 +476,11 @@ lower_copy_memory_to_image(
    return true;
 }
 
-/* BC4-BC7 emulation (panvk_bc_emu.h): after a copy into an emulated image, re-run the
- * transcoder over each copied region so the hidden plane 1 matches the blocks in plane 0. */
+/* BC emulation (panvk_bc_emu.h): transcode BC blocks into the hardware carrier plane
+ * (plane 0 when img->bc_emu.no_raw, else hidden plane 1). */
 struct bc_emu_region {
+   VkImageSubresourceLayers src_sub;
+   VkOffset3D src_offset;
    VkImageSubresourceLayers sub;
    VkOffset3D offset;
    VkExtent3D extent;
@@ -502,20 +505,63 @@ bc_emu_barrier(struct panvk_cmd_buffer *cmdbuf)
 }
 
 static void
-bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
-                 const struct bc_emu_region *regions, uint32_t region_count)
+bc_emu_barrier_post(struct panvk_cmd_buffer *cmdbuf)
+{
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_BLIT_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+}
+
+static void
+bc_emu_barrier_copy_to_compute(struct panvk_cmd_buffer *cmdbuf)
+{
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+}
+
+static void
+bc_emu_transcode_img(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *src_img,
+                     struct panvk_image *dst_img, const struct bc_emu_region *regions,
+                     uint32_t region_count, bool need_pre_barrier)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_physical_device *pdev = to_panvk_physical_device(dev->vk.physical);
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    VkCommandBuffer cmd = panvk_cmd_buffer_to_handle(cmdbuf);
-   const VkFormat format = img->vk.format;
+   const VkFormat format = dst_img->vk.format;
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkBuffer buffer;
 
    /* A 3D image goes through the 3D variant: its depth slices take the place of layers. */
-   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
-   VkResult result = panvk_bc_emu_get_pipeline(dev, format, is_3d, &pipeline, &layout);
+   const bool is_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
+   VkResult result = panvk_bc_emu_get_pipeline(dev, format, is_3d, false, &pipeline, &layout);
    if (result == VK_SUCCESS)
       result = panvk_bc_emu_get_buffer(dev, &buffer);
    if (result != VK_SUCCESS) {
@@ -524,7 +570,11 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
    }
 
    /* The copy's writes, whichever pipeline made them, before the transcoder reads plane 0. */
-   bc_emu_barrier(cmdbuf);
+   if (need_pre_barrier)
+      bc_emu_barrier(cmdbuf);
+
+   const uint32_t sbw = vk_format_get_blockwidth(src_img->vk.format);
+   const uint32_t sbh = vk_format_get_blockheight(src_img->vk.format);
 
    struct panvk_cmd_meta_compute_save_ctx save = {0};
    meta_compute_start(cmdbuf, &save);
@@ -532,11 +582,11 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
 
    for (uint32_t i = 0; i < region_count; i++) {
       const struct bc_emu_region *r = &regions[i];
-      const VkExtent3D mip = vk_image_mip_level_extent(&img->vk, r->sub.mipLevel);
+      const VkExtent3D mip = vk_image_mip_level_extent(&dst_img->vk, r->sub.mipLevel);
       const uint32_t x0 = r->offset.x & ~3u, y0 = r->offset.y & ~3u;
       const uint32_t x1 = MIN2((uint32_t)r->offset.x + r->extent.width, mip.width);
       const uint32_t y1 = MIN2((uint32_t)r->offset.y + r->extent.height, mip.height);
-      uint32_t layers = vk_image_subresource_layer_count(&img->vk, &r->sub), z0 = 0;
+      uint32_t layers = vk_image_subresource_layer_count(&dst_img->vk, &r->sub), z0 = 0;
       if (is_3d) {
          z0 = MAX2(r->offset.z, 0);
          const uint32_t z1 = MIN2(z0 + r->extent.depth, mip.depth);
@@ -553,15 +603,15 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .pNext = &load_usage,
          .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-         .image = panvk_image_to_handle(img),
+         .image = panvk_image_to_handle(src_img),
          .viewType = is_3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY,
          .format = panvk_bc_emu_load_format(format),
          .subresourceRange =
             {
                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-               .baseMipLevel = r->sub.mipLevel,
+               .baseMipLevel = r->src_sub.mipLevel,
                .levelCount = 1,
-               .baseArrayLayer = is_3d ? 0 : r->sub.baseArrayLayer,
+               .baseArrayLayer = is_3d ? 0 : r->src_sub.baseArrayLayer,
                .layerCount = is_3d ? 1 : layers,
             },
       };
@@ -575,8 +625,16 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
          .usage = VK_IMAGE_USAGE_STORAGE_BIT,
       };
       vi.pNext = &store_usage;
-      vi.format = panvk_bc_emu_store_format(to_panvk_physical_device(dev->vk.physical), format);
-      vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+      vi.image = panvk_image_to_handle(dst_img);
+      vi.format = panvk_bc_emu_store_format(pdev, format);
+      vi.subresourceRange = (VkImageSubresourceRange){
+         .aspectMask = dst_img->bc_emu.no_raw ? VK_IMAGE_ASPECT_COLOR_BIT
+                                              : VK_IMAGE_ASPECT_PLANE_1_BIT,
+         .baseMipLevel = r->sub.mipLevel,
+         .levelCount = 1,
+         .baseArrayLayer = is_3d ? 0 : r->sub.baseArrayLayer,
+         .layerCount = is_3d ? 1 : layers,
+      };
       result = vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &vi, &store_view);
       if (result != VK_SUCCESS)
          break;
@@ -614,13 +672,25 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
       disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
                                     ARRAY_SIZE(writes), writes);
 
-      /* bc_decoder.glsl's push constants: the block-aligned region offset (a 2D array view
-       * starts at the region's first layer, so z is 0; a 3D view is the whole mip level, so z is
-       * the first slice), the format, an unused image type, the region size in texels, and -1 for
-       * the content census RADV keeps. */
-      const int32_t pc[8] = {(int32_t)x0, (int32_t)y0, (int32_t)z0,
-                             panvk_bc_emu_shader_format(format), 0,
-                             (int32_t)(x1 - x0), (int32_t)(y1 - y0), -1};
+      int32_t src_dx = 0, src_dy = 0, src_dz = 0;
+      if (src_img != dst_img) {
+         const int32_t src_bx = (int32_t)((uint32_t)r->src_offset.x / sbw);
+         const int32_t src_by = (int32_t)((uint32_t)r->src_offset.y / sbh);
+         const int32_t src_z0 = is_3d ? MAX2(r->src_offset.z, 0) : 0;
+         src_dx = src_bx - (int32_t)(x0 >> 2);
+         src_dy = src_by - (int32_t)(y0 >> 2);
+         src_dz = src_z0 - (int32_t)z0;
+      }
+
+      /* 48-byte push constants shared by bc_decoder.glsl and panvk_bc_etc2.comp. */
+      const uint32_t pc[12] = {
+         x0, y0, z0,
+         (uint32_t)panvk_bc_emu_shader_format(format),
+         0u,
+         x1 - x0, y1 - y0,
+         (uint32_t)-1,
+         (uint32_t)src_dx, (uint32_t)src_dy, (uint32_t)src_dz, 0u,
+      };
       disp->CmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
       disp->CmdDispatch(cmd, DIV_ROUND_UP(DIV_ROUND_UP(x1 - x0, 4), 8),
                         DIV_ROUND_UP(DIV_ROUND_UP(y1 - y0, 4), 8), layers);
@@ -630,8 +700,155 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
    if (result != VK_SUCCESS)
       vk_command_buffer_set_error(&cmdbuf->vk, result);
 
-   /* The new plane 1 before anything samples it. */
-   bc_emu_barrier(cmdbuf);
+   /* Flush compute writes to the carrier plane before anything samples it. */
+   bc_emu_barrier_post(cmdbuf);
+}
+
+static void
+bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+                 const struct bc_emu_region *regions, uint32_t region_count)
+{
+   bc_emu_transcode_img(cmdbuf, img, img, regions, region_count, true);
+}
+
+static bool
+bc_emu_can_transcode_from_memory(const struct panvk_image *img,
+                                 const VkCopyDeviceMemoryImageInfoKHR *info)
+{
+   const uint32_t blk_B = vk_format_get_blocksize(img->vk.format);
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkDeviceMemoryImageCopyKHR *r = &info->pRegions[i];
+      const struct vk_image_buffer_layout buf_layout =
+         vk_image_memory_copy_layout(&img->vk, r);
+      if ((r->addressRange.address & (blk_B - 1)) != 0 ||
+          (buf_layout.row_stride_B % blk_B) != 0 ||
+          (buf_layout.image_stride_B % blk_B) != 0)
+         return false;
+   }
+   return true;
+}
+
+static void
+bc_emu_transcode_from_memory(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+                             const VkCopyDeviceMemoryImageInfoKHR *info)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_physical_device *pdev = to_panvk_physical_device(dev->vk.physical);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cmd = panvk_cmd_buffer_to_handle(cmdbuf);
+   const VkFormat format = img->vk.format;
+   const uint32_t blk_B = vk_format_get_blocksize(format);
+   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   VkBuffer buffer;
+
+   VkResult result = panvk_bc_emu_get_pipeline(dev, format, is_3d, true, &pipeline, &layout);
+   if (result == VK_SUCCESS)
+      result = panvk_bc_emu_get_buffer(dev, &buffer);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmdbuf->vk, result);
+      return;
+   }
+
+   struct panvk_cmd_meta_compute_save_ctx save = {0};
+   meta_compute_start(cmdbuf, &save);
+   disp->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkDeviceMemoryImageCopyKHR *r = &info->pRegions[i];
+      const VkExtent3D mip = vk_image_mip_level_extent(&img->vk, r->imageSubresource.mipLevel);
+      const uint32_t x0 = r->imageOffset.x & ~3u, y0 = r->imageOffset.y & ~3u;
+      const uint32_t x1 = MIN2((uint32_t)r->imageOffset.x + r->imageExtent.width, mip.width);
+      const uint32_t y1 = MIN2((uint32_t)r->imageOffset.y + r->imageExtent.height, mip.height);
+      uint32_t layers = vk_image_subresource_layer_count(&img->vk, &r->imageSubresource), z0 = 0;
+      if (is_3d) {
+         z0 = MAX2(r->imageOffset.z, 0);
+         const uint32_t z1 = MIN2(z0 + r->imageExtent.depth, mip.depth);
+         layers = z1 > z0 ? z1 - z0 : 0;
+      }
+      if (x1 <= x0 || y1 <= y0 || !layers)
+         continue;
+
+      const struct vk_image_buffer_layout buf_layout =
+         vk_image_memory_copy_layout(&img->vk, r);
+      const uint64_t src_va = r->addressRange.address;
+      const uint32_t src_row_blocks = buf_layout.row_stride_B / blk_B;
+      const uint32_t src_slice_blocks = (uint32_t)(buf_layout.image_stride_B / blk_B);
+
+      const VkImageViewUsageCreateInfo store_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+      };
+      const VkImageViewCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = &store_usage,
+         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+         .image = panvk_image_to_handle(img),
+         .viewType = is_3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+         .format = panvk_bc_emu_store_format(pdev, format),
+         .subresourceRange =
+            {
+               .aspectMask = img->bc_emu.no_raw ? VK_IMAGE_ASPECT_COLOR_BIT
+                                                : VK_IMAGE_ASPECT_PLANE_1_BIT,
+               .baseMipLevel = r->imageSubresource.mipLevel,
+               .levelCount = 1,
+               .baseArrayLayer = is_3d ? 0 : r->imageSubresource.baseArrayLayer,
+               .layerCount = is_3d ? 1 : layers,
+            },
+      };
+      VkImageView store_view;
+      result = vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &vi, &store_view);
+      if (result != VK_SUCCESS)
+         break;
+
+      const VkDescriptorImageInfo store_info = {
+         .imageView = store_view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkDescriptorBufferInfo stats_info = {buffer, 0, PANVK_BC_EMU_STATS_SIZE};
+      const VkDescriptorBufferInfo lut_info = {buffer, PANVK_BC_EMU_STATS_SIZE,
+                                               PANVK_BC_EMU_LUT_SIZE};
+      const VkDescriptorBufferInfo tables_info = {buffer, PANVK_BC_EMU_TABLES_OFFSET,
+                                                  PANVK_BC_EMU_TABLES_SIZE};
+      const VkWriteDescriptorSet writes[] = {
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+          .pImageInfo = &store_info},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .pBufferInfo = &stats_info},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .pBufferInfo = &lut_info},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .pBufferInfo = &tables_info},
+      };
+      disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
+                                    ARRAY_SIZE(writes), writes);
+
+      const uint32_t pc[12] = {
+         x0, y0, z0,
+         (uint32_t)panvk_bc_emu_shader_format(format),
+         0u,
+         x1 - x0, y1 - y0,
+         (uint32_t)-1,
+         (uint32_t)src_va,
+         (uint32_t)(src_va >> 32),
+         src_row_blocks,
+         src_slice_blocks,
+      };
+      disp->CmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+      disp->CmdDispatch(cmd, DIV_ROUND_UP(DIV_ROUND_UP(x1 - x0, 4), 8),
+                        DIV_ROUND_UP(DIV_ROUND_UP(y1 - y0, 4), 8), layers);
+   }
+
+   meta_compute_end(cmdbuf, &save);
+   if (result != VK_SUCCESS)
+      vk_command_buffer_set_error(&cmdbuf->vk, result);
+
+   bc_emu_barrier_post(cmdbuf);
 }
 
 /* Every mip level, layer and slice of a linear image, from what its plane 0 holds now. */
@@ -641,8 +858,13 @@ bc_emu_refresh_image(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img)
    const uint32_t levels = img->vk.mip_levels;
    STACK_ARRAY(struct bc_emu_region, regions, levels);
    for (uint32_t l = 0; l < levels; l++) {
+      const VkImageSubresourceLayers sub = {
+         VK_IMAGE_ASPECT_COLOR_BIT, l, 0, img->vk.array_layers
+      };
       regions[l] = (struct bc_emu_region){
-         .sub = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, img->vk.array_layers},
+         .src_sub = sub,
+         .src_offset = {0, 0, 0},
+         .sub = sub,
          .offset = {0, 0, 0},
          .extent = vk_image_mip_level_extent(&img->vk, l),
       };
@@ -745,6 +967,86 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    if (lower_copy_memory_to_image(commandBuffer, pCopyMemoryInfo))
       return;
 
+   const struct panvk_physical_device *pdev = to_panvk_physical_device(dev->vk.physical);
+   const bool bc_emu = panvk_bc_emu_format(pdev, img->vk.format);
+   const bool bc_direct = bc_emu && panvk_bc_emu_has_buf_pipeline(pdev, img->vk.format);
+
+   if (img->bc_emu.no_raw) {
+      /* Single-plane carrier only: transcode directly from source memory into
+       * plane 0 (skip raw plane copy completely). */
+      if (bc_emu_can_transcode_from_memory(img, pCopyMemoryInfo)) {
+         bc_emu_transcode_from_memory(cmdbuf, img, pCopyMemoryInfo);
+         return;
+      }
+
+      /* Rare unaligned-source safety net: stage tightly packed into 16B-aligned
+       * GPU scratch memory, then transcode from it. */
+      const uint32_t blk_B = vk_format_get_blocksize(img->vk.format);
+      const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+      for (uint32_t i = 0; i < pCopyMemoryInfo->regionCount; i++) {
+         const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
+         const struct vk_image_buffer_layout buf_layout =
+            vk_image_memory_copy_layout(&img->vk, r);
+         const uint32_t bw = DIV_ROUND_UP(r->imageExtent.width, 4);
+         const uint32_t bh = DIV_ROUND_UP(r->imageExtent.height, 4);
+         const uint32_t slices =
+            is_3d ? r->imageExtent.depth
+                  : vk_image_subresource_layer_count(&img->vk, &r->imageSubresource);
+         const uint64_t dst_row_B = (uint64_t)bw * blk_B;
+         const uint64_t dst_slice_B = dst_row_B * bh;
+         const uint64_t total_B = dst_slice_B * slices;
+         if (!total_B)
+            continue;
+
+         struct pan_ptr tmp = panvk_cmd_alloc_dev_mem(cmdbuf, desc, total_B, 16);
+         if (!tmp.gpu) {
+            vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+
+         for (uint32_t s = 0; s < slices; s++) {
+            for (uint32_t row = 0; row < bh; row++) {
+               const VkDeviceMemoryCopyKHR copy = {
+                  .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+                  .srcRange = {
+                     .address = r->addressRange.address +
+                                s * buf_layout.image_stride_B +
+                                row * (uint64_t)buf_layout.row_stride_B,
+                     .size = dst_row_B,
+                  },
+                  .dstRange = {
+                     .address = tmp.gpu + s * dst_slice_B + row * dst_row_B,
+                     .size = dst_row_B,
+                  },
+               };
+               const VkCopyDeviceMemoryInfoKHR cinfo = {
+                  .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
+                  .regionCount = 1,
+                  .pRegions = &copy,
+               };
+               panvk_per_arch(CmdCopyMemoryKHR)(commandBuffer, &cinfo);
+            }
+         }
+         bc_emu_barrier_copy_to_compute(cmdbuf);
+
+         VkDeviceMemoryImageCopyKHR staged_r = *r;
+         staged_r.addressRange = (VkDeviceAddressRangeKHR){
+            .address = tmp.gpu,
+            .size = total_B,
+         };
+         staged_r.addressRowLength = 0;
+         staged_r.addressImageHeight = 0;
+         const VkCopyDeviceMemoryImageInfoKHR staged_info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
+            .image = pCopyMemoryInfo->image,
+            .regionCount = 1,
+            .pRegions = &staged_r,
+         };
+         bc_emu_transcode_from_memory(cmdbuf, img, &staged_info);
+      }
+      return;
+   }
+
    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(img);
    struct vk_meta_copy_image_properties img_props =
       panvk_meta_copy_get_image_properties(img, use_gfx_pipeline, true);
@@ -776,16 +1078,28 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
       meta_compute_end(cmdbuf, &save);
    }
 
-   if (panvk_bc_emu_format(to_panvk_physical_device(dev->vk.physical), img->vk.format)) {
-      const uint32_t n = pCopyMemoryInfo->regionCount;
-      STACK_ARRAY(struct bc_emu_region, regions, n);
-      for (uint32_t i = 0; i < n; i++) {
-         const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
-         regions[i] = (struct bc_emu_region){r->imageSubresource, r->imageOffset,
-                                             r->imageExtent};
+   if (bc_emu) {
+      /* Two-plane image (!no_raw): when direct buffer transcoding is available,
+       * read directly from the immutable source buffer into plane 1 without a
+       * mid-copy barrier waiting on plane 0 writes! */
+      if (bc_direct && bc_emu_can_transcode_from_memory(img, pCopyMemoryInfo)) {
+         bc_emu_transcode_from_memory(cmdbuf, img, pCopyMemoryInfo);
+      } else {
+         const uint32_t n = pCopyMemoryInfo->regionCount;
+         STACK_ARRAY(struct bc_emu_region, regions, n);
+         for (uint32_t i = 0; i < n; i++) {
+            const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
+            regions[i] = (struct bc_emu_region){
+               .src_sub = r->imageSubresource,
+               .src_offset = r->imageOffset,
+               .sub = r->imageSubresource,
+               .offset = r->imageOffset,
+               .extent = r->imageExtent,
+            };
+         }
+         bc_emu_transcode(cmdbuf, img, regions, n);
+         STACK_ARRAY_FINISH(regions);
       }
-      bc_emu_transcode(cmdbuf, img, regions, n);
-      STACK_ARRAY_FINISH(regions);
    }
 }
 
@@ -959,6 +1273,100 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    if (lower_copy_image(commandBuffer, pCopyImageInfo))
       return;
 
+   if (dst_img->bc_emu.no_raw) {
+      /* dst_img holds only its hardware carrier plane (no raw plane 0). */
+      const uint32_t sbw = vk_format_get_blockwidth(src_img->vk.format);
+      const uint32_t sbh = vk_format_get_blockheight(src_img->vk.format);
+      const uint32_t n = pCopyImageInfo->regionCount;
+
+      if (!drm_is_afbc(src_img->vk.drm_format_mod) &&
+          src_img->vk.image_type == dst_img->vk.image_type &&
+          !src_img->bc_emu.no_raw) {
+         /* Fast zero-copy path: transcode directly from src_img plane 0 into
+          * dst_img carrier plane 0 in a single compute pass. */
+         STACK_ARRAY(struct bc_emu_region, regions, n);
+         for (uint32_t i = 0; i < n; i++) {
+            const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
+            regions[i] = (struct bc_emu_region){
+               .src_sub = r->srcSubresource,
+               .src_offset = r->srcOffset,
+               .sub = r->dstSubresource,
+               .offset = r->dstOffset,
+               .extent = {r->extent.width * 4 / sbw, r->extent.height * 4 / sbh,
+                          r->extent.depth},
+            };
+         }
+         bc_emu_transcode_img(cmdbuf, src_img, dst_img, regions, n, false);
+         STACK_ARRAY_FINISH(regions);
+         return;
+      }
+
+      /* Fallback (AFBC uncompressed source or 2D<->3D cross-dimension copy):
+       * copy src_img region to tightly-packed scratch memory, then transcode. */
+      const uint32_t blk_B = vk_format_get_blocksize(dst_img->vk.format);
+      const bool dst_is_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
+      for (uint32_t i = 0; i < n; i++) {
+         const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
+         const VkExtent3D dst_ext = {
+            r->extent.width * 4 / sbw,
+            r->extent.height * 4 / sbh,
+            r->extent.depth,
+         };
+         const uint32_t bw = DIV_ROUND_UP(dst_ext.width, 4);
+         const uint32_t bh = DIV_ROUND_UP(dst_ext.height, 4);
+         const uint32_t slices =
+            dst_is_3d ? dst_ext.depth
+                      : vk_image_subresource_layer_count(&dst_img->vk, &r->dstSubresource);
+         const uint64_t total_B = (uint64_t)bw * bh * slices * blk_B;
+         if (!total_B)
+            continue;
+
+         struct pan_ptr tmp = panvk_cmd_alloc_dev_mem(cmdbuf, desc, total_B, 16);
+         if (!tmp.gpu) {
+            vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+
+         const VkDeviceMemoryImageCopyKHR read_r = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+            .addressRange = {.address = tmp.gpu, .size = total_B},
+            .addressRowLength = 0,
+            .addressImageHeight = 0,
+            .imageSubresource = r->srcSubresource,
+            .imageOffset = r->srcOffset,
+            .imageExtent = r->extent,
+            .imageLayout = pCopyImageInfo->srcImageLayout,
+         };
+         const VkCopyDeviceMemoryImageInfoKHR read_info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
+            .image = pCopyImageInfo->srcImage,
+            .regionCount = 1,
+            .pRegions = &read_r,
+         };
+         panvk_per_arch(CmdCopyImageToMemoryKHR)(commandBuffer, &read_info);
+         bc_emu_barrier_copy_to_compute(cmdbuf);
+
+         const VkDeviceMemoryImageCopyKHR write_r = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+            .addressRange = {.address = tmp.gpu, .size = total_B},
+            .addressRowLength = 0,
+            .addressImageHeight = 0,
+            .imageSubresource = r->dstSubresource,
+            .imageOffset = r->dstOffset,
+            .imageExtent = dst_ext,
+            .imageLayout = pCopyImageInfo->dstImageLayout,
+         };
+         const VkCopyDeviceMemoryImageInfoKHR write_info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
+            .image = pCopyImageInfo->dstImage,
+            .regionCount = 1,
+            .pRegions = &write_r,
+         };
+         bc_emu_transcode_from_memory(cmdbuf, dst_img, &write_info);
+      }
+      return;
+   }
+
    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(dst_img);
    struct vk_meta_copy_image_properties dst_img_props =
       panvk_meta_copy_get_image_properties(dst_img, use_gfx_pipeline, true);
@@ -1001,8 +1409,13 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < n; i++) {
          const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
          regions[i] = (struct bc_emu_region){
-            r->dstSubresource, r->dstOffset,
-            {r->extent.width * 4 / sbw, r->extent.height * 4 / sbh, r->extent.depth}};
+            .src_sub = r->dstSubresource,
+            .src_offset = r->dstOffset,
+            .sub = r->dstSubresource,
+            .offset = r->dstOffset,
+            .extent = {r->extent.width * 4 / sbw, r->extent.height * 4 / sbh,
+                       r->extent.depth},
+         };
       }
       bc_emu_transcode(cmdbuf, dst_img, regions, n);
       STACK_ARRAY_FINISH(regions);

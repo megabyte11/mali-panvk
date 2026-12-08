@@ -46,12 +46,16 @@ enum panvk_bc_emu_profile {
 
 enum panvk_bc_emu_variant {
    PANVK_BC_EMU_U32X4, /* BC4 -> BC3, byte shuffle */
-   PANVK_BC_EMU_EAC,   /* BC5 -> EAC_R11G11 */
+   PANVK_BC_EMU_EAC,   /* BC5 -> EAC_R11G11 (UNORM/SNORM) */
    PANVK_BC_EMU_BC3,   /* BC7 -> BC3 */
    PANVK_BC_EMU_SNORM8,
    PANVK_BC_EMU_F16,
    PANVK_BC_EMU_ASTC,  /* BC1/BC2/BC3/BC7 -> ASTC 4x4 */
-   PANVK_BC_EMU_EAC_R, /* BC4 -> EAC_R11 */
+   PANVK_BC_EMU_EAC_R, /* BC4 -> EAC_R11 (UNORM/SNORM) */
+   PANVK_BC_EMU_ETC2_BC1_RGB,
+   PANVK_BC_EMU_ETC2_BC1_RGBA,
+   PANVK_BC_EMU_ETC2_BC2,
+   PANVK_BC_EMU_ETC2_BC3,
    PANVK_BC_EMU_VARIANT_COUNT,
 };
 
@@ -109,9 +113,19 @@ VkFormat panvk_bc_emu_load_format(VkFormat format);
 /* The shader's format code (BC_FMT_* in bc_decoder.glsl). */
 int panvk_bc_emu_shader_format(VkFormat format);
 
-/* The transcoder for `format`, over 2D arrays or (is_3d) 3D images. */
+/* Whether a direct buffer-source transcoder pipeline exists for `format`. */
+bool panvk_bc_emu_has_buf_pipeline(const struct panvk_physical_device *pdev, VkFormat format);
+
+/* Whether an emulated BC image can omit raw plane 0 and store only the
+ * hardware carrier plane (single-plane, !TRANSFER_SRC, OPTIMAL). */
+bool panvk_bc_emu_can_drop_raw(const struct panvk_physical_device *pdev,
+                               const VkImageCreateInfo *pCreateInfo);
+
+/* The transcoder for `format`, over 2D arrays or (is_3d) 3D images, reading
+ * either from plane 0 (from_buf == false) or directly from a source buffer VA. */
 VkResult panvk_bc_emu_get_pipeline(struct panvk_device *dev, VkFormat format, bool is_3d,
-                                   VkPipeline *pipeline_out, VkPipelineLayout *layout_out);
+                                   bool from_buf, VkPipeline *pipeline_out,
+                                   VkPipelineLayout *layout_out);
 VkResult panvk_bc_emu_get_buffer(struct panvk_device *dev, VkBuffer *buffer_out);
 
 void panvk_bc_emu_device_init(struct panvk_device *dev);

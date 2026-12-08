@@ -96,6 +96,43 @@ foreach v : [['u32x4', 'BC_OUT_U32X4'], ['eac', 'BC_OUT_EAC'], ['bc3', 'BC_OUT_B
   endforeach
 endforeach
 
+# Direct buffer-source variants of bc_decoder.glsl (single-pass upload without
+# reading back from plane 0; enables dropping plane 0 when !TRANSFER_SRC).
+foreach v : [['eac', 'BC_OUT_EACBUF'], ['eac_r', 'BC_OUT_EACRBUF'],
+             ['astc', 'BC_OUT_ASTCBUF'], ['f16', 'BC_OUT_F16BUF']]
+  foreach d : [['', []], ['_3d', ['-DBC_3D']]]
+    libpanvk_files += custom_target(
+      'bc_decoder_@0@_buf@1@_spv.h'.format(v[0], d[0]),
+      input : ['panvk_bc_spv_gen.py', bc_decoder_glsl_file],
+      output : 'bc_decoder_@0@_buf@1@_spv.h'.format(v[0], d[0]),
+      command : [
+        prog_python, '@INPUT0@', prog_glslang, '@INPUT1@', '@OUTPUT@',
+        '-D@0@'.format(v[1]), '-DBC_TABLES_BUFFER', d[1],
+      ],
+    )
+  endforeach
+endforeach
+
+# BC1-BC3 -> ETC2/EAC palette-domain transcoders (4 bpp for BC1 RGB/RGBA,
+# exact 8-level EAC alpha for BC2/BC3), folded per mode via spirv-opt -O.
+foreach m : [['etc2_bc1_rgb', '0'], ['etc2_bc1_rgba', '1'],
+             ['etc2_bc2', '2'], ['etc2_bc3', '3']]
+  foreach s : [['', []], ['_buf', ['-DBC_SRC_BUFFER']]]
+    foreach d : [['', []], ['_3d', ['-DBC_3D']]]
+      libpanvk_files += custom_target(
+        'bc_decoder_@0@@1@@2@_spv.h'.format(m[0], s[0], d[0]),
+        input : ['panvk_bc_spv_gen.py', 'panvk_bc_etc2.comp'],
+        output : 'bc_decoder_@0@@1@@2@_spv.h'.format(m[0], s[0], d[0]),
+        command : [
+          prog_python, '@INPUT0@', prog_glslang, '@INPUT1@', '@OUTPUT@',
+          '-DXC_MODE_FIXED=@0@'.format(m[1]), '-DXC_OPTS_FIXED=0x3420000',
+          s[1], d[1],
+        ],
+      )
+    endforeach
+  endforeach
+endforeach
+
 panvk_deps = []
 panvk_flags = []
 panvk_per_arch_libs = []

@@ -151,6 +151,17 @@ enum panvk_cmd_graphics_dirty_state {
    PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT,
 };
 
+#if PAN_ARCH >= 10
+struct panvk_frag_written {
+   bool valid;
+   bool overflow;
+   uint8_t count;
+   struct {
+      uint64_t start, end;
+   } ranges[16];
+};
+#endif
+
 struct panvk_cmd_graphics_state {
    struct panvk_descriptor_state desc_state;
 
@@ -329,6 +340,7 @@ struct panvk_cmd_graphics_state {
 
 #if PAN_ARCH >= 10
    uint64_t tsd;
+   struct panvk_frag_written frag_written;
 #endif
 
    struct panvk_pipeline_stats_state stats;
@@ -755,6 +767,8 @@ s_attachment_read(const struct panvk_shader_variant *fs,
 }
 
 #if PAN_ARCH >= 10
+void panvk_per_arch(cmd_track_frag_writes)(struct panvk_cmd_buffer *cmdbuf);
+
 void panvk_per_arch(cmd_draw_rects)(struct vk_command_buffer *cmd,
                                     struct vk_meta_device *meta,
                                     uint32_t rect_count,

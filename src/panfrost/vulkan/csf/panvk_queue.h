@@ -58,9 +58,11 @@ struct panvk_subqueue {
 
    /* Ring of tiny catch-up CS slots used on kbase CSF to advance progress_seqno
     * registers when this subqueue was skipped on earlier empty submissions. */
+#define PANVK_KBASE_SYNC_CATCHUP_SLOTS 1024
    struct {
       struct panvk_priv_mem buf;
       uint32_t next_slot;
+      uint64_t slot_seq[PANVK_KBASE_SYNC_CATCHUP_SLOTS];
       uint64_t deferred_seqno_delta[PANVK_SUBQUEUE_COUNT];
    } sync_catchup;
 

@@ -22,13 +22,18 @@
  * BC4 -> EAC_R11, BC7 -> BC3 and BC7 -> ASTC transcodes reading the blocks straight from the copy's
  * source buffer (pc.src_va) instead of plane 0, so an upload is one pass. Used when the carrier plane
  * shares plane 0's memory (radv_image.xclipse_bc_alias). */
-#if defined(BC_OUT_EACBUF) || defined(BC_OUT_EACRBUF) || defined(BC_OUT_BC3BUF) || defined(BC_OUT_ASTC7BUF)
+#if defined(BC_OUT_EACBUF) || defined(BC_OUT_EACRBUF) || defined(BC_OUT_BC3BUF) || \
+    defined(BC_OUT_ASTC7BUF) || defined(BC_OUT_ASTCBUF) || defined(BC_OUT_F16BUF)
 #if defined(BC_OUT_EACBUF)
 #define BC_OUT_EAC
 #elif defined(BC_OUT_EACRBUF)
 #define BC_OUT_EAC_R
 #elif defined(BC_OUT_ASTC7BUF)
 #define BC_OUT_ASTC7
+#elif defined(BC_OUT_ASTCBUF)
+#define BC_OUT_ASTC
+#elif defined(BC_OUT_F16BUF)
+#define BC_OUT_F16
 #else
 #define BC_OUT_BC3
 #endif
@@ -36,7 +41,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BcSrcBlocks { uvec4 b[]; };
-/* 8-byte blocks (BC4). */
+/* 8-byte blocks (BC1, BC4). */
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BcSrcBlocks8 { uvec2 b[]; };
 #endif
 
@@ -2489,11 +2494,19 @@ void main()
    const uint src_idx = uint(layer) * pc.src_slice_blocks + uint(by) * pc.src_row_blocks + uint(bx);
 #if defined(BC_OUT_EAC_R)
    uvec4 blk = uvec4(BcSrcBlocks8(pc.src_va).b[src_idx], 0u, 0u);
+#elif defined(BC_OUT_ASTC)
+   uvec4 blk = (pc.format == BC_FMT_BC1_RGB || pc.format == BC_FMT_BC1_RGBA)
+                  ? uvec4(BcSrcBlocks8(pc.src_va).b[src_idx], 0u, 0u)
+                  : BcSrcBlocks(pc.src_va).b[src_idx];
 #else
    uvec4 blk = BcSrcBlocks(pc.src_va).b[src_idx];
 #endif
 #else
-   uvec4 blk = texelFetch(s_blocks, ivec3(c0.x >> 2, c0.y >> 2, c0.z), 0);
+   uvec4 blk = texelFetch(s_blocks,
+                          ivec3((c0.x >> 2) + int(pc.src_va.x),
+                                (c0.y >> 2) + int(pc.src_va.y),
+                                c0.z + int(pc.src_row_blocks)),
+                          0);
 #endif
 
    /* [BCCONTENT]: sample 64 source blocks per dispatch for the content-repeat census.

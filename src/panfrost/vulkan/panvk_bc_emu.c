@@ -10,9 +10,11 @@
 
 #include <string.h>
 
+#include "util/log.h"
 #include "util/u_debug.h"
 #include "vk_format.h"
 #include "vk_meta.h"
+#include "vk_util.h"
 
 #include "kmod/kbase_kmod.h"
 #include "panvk_device.h"
@@ -68,6 +70,82 @@ static const uint32_t bc_emu_eac_r_3d_spv[] = {
 #include "bc_decoder_eac_r_3d_spv.h"
 };
 
+/* Direct buffer-source variants of bc_decoder.glsl. */
+static const uint32_t bc_emu_eac_buf_spv[] = {
+#include "bc_decoder_eac_buf_spv.h"
+};
+static const uint32_t bc_emu_eac_buf_3d_spv[] = {
+#include "bc_decoder_eac_buf_3d_spv.h"
+};
+static const uint32_t bc_emu_eac_r_buf_spv[] = {
+#include "bc_decoder_eac_r_buf_spv.h"
+};
+static const uint32_t bc_emu_eac_r_buf_3d_spv[] = {
+#include "bc_decoder_eac_r_buf_3d_spv.h"
+};
+static const uint32_t bc_emu_astc_buf_spv[] = {
+#include "bc_decoder_astc_buf_spv.h"
+};
+static const uint32_t bc_emu_astc_buf_3d_spv[] = {
+#include "bc_decoder_astc_buf_3d_spv.h"
+};
+static const uint32_t bc_emu_f16_buf_spv[] = {
+#include "bc_decoder_f16_buf_spv.h"
+};
+static const uint32_t bc_emu_f16_buf_3d_spv[] = {
+#include "bc_decoder_f16_buf_3d_spv.h"
+};
+
+/* BC1-BC3 -> ETC2/EAC transcoders (image + buffer source, 2D array + 3D). */
+static const uint32_t bc_emu_etc2_bc1_rgb_spv[] = {
+#include "bc_decoder_etc2_bc1_rgb_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgb_3d_spv[] = {
+#include "bc_decoder_etc2_bc1_rgb_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgb_buf_spv[] = {
+#include "bc_decoder_etc2_bc1_rgb_buf_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgb_buf_3d_spv[] = {
+#include "bc_decoder_etc2_bc1_rgb_buf_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgba_spv[] = {
+#include "bc_decoder_etc2_bc1_rgba_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgba_3d_spv[] = {
+#include "bc_decoder_etc2_bc1_rgba_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgba_buf_spv[] = {
+#include "bc_decoder_etc2_bc1_rgba_buf_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc1_rgba_buf_3d_spv[] = {
+#include "bc_decoder_etc2_bc1_rgba_buf_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc2_spv[] = {
+#include "bc_decoder_etc2_bc2_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc2_3d_spv[] = {
+#include "bc_decoder_etc2_bc2_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc2_buf_spv[] = {
+#include "bc_decoder_etc2_bc2_buf_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc2_buf_3d_spv[] = {
+#include "bc_decoder_etc2_bc2_buf_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc3_spv[] = {
+#include "bc_decoder_etc2_bc3_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc3_3d_spv[] = {
+#include "bc_decoder_etc2_bc3_3d_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc3_buf_spv[] = {
+#include "bc_decoder_etc2_bc3_buf_spv.h"
+};
+static const uint32_t bc_emu_etc2_bc3_buf_3d_spv[] = {
+#include "bc_decoder_etc2_bc3_buf_3d_spv.h"
+};
+
 /* The BC5 -> EAC_R11G11 tables, generated offline for RADV (eac_lut, eac_remap). */
 #include "eac_lut.h"
 
@@ -75,6 +153,8 @@ static const uint32_t bc_emu_eac_r_3d_spv[] = {
 #define PANVK_BC_EMU_META_KEY (VK_META_OBJECT_KEY_DRIVER_OFFSET + 0x4243u)
 
 DEBUG_GET_ONCE_BOOL_OPTION(no_bc_emu, "PANVK_NO_BC_EMU", false)
+DEBUG_GET_ONCE_BOOL_OPTION(bc_etc2, "PANVK_BC_ETC2", true)
+DEBUG_GET_ONCE_BOOL_OPTION(bc_no_raw, "PANVK_BC_NO_RAW", true)
 
 /* TEXTURE_FEATURES_0 bits, the compressed format ids of the v6/v7 genxml: EAC R11 UNORM 2,
  * EAC RG11 UNORM 4, BC1..BC3 7..9, BC4_UNORM..BC7 10..16, ASTC 2D LDR 22. */
@@ -82,6 +162,27 @@ DEBUG_GET_ONCE_BOOL_OPTION(no_bc_emu, "PANVK_NO_BC_EMU", false)
 #define TF_BC47 (0x7fu << 10)
 #define TF_EAC  ((1u << 2) | (1u << 4))
 #define TF_ASTC (1u << 22)
+
+static bool
+bc_emu_native_etc2(const struct panvk_physical_device *pdev)
+{
+   static const enum pipe_format fmts[] = {
+      PIPE_FORMAT_ETC2_RGB8,
+      PIPE_FORMAT_ETC2_RGB8A1,
+      PIPE_FORMAT_ETC2_RGBA8,
+      PIPE_FORMAT_ETC2_R11_UNORM,
+      PIPE_FORMAT_ETC2_R11_SNORM,
+      PIPE_FORMAT_ETC2_RG11_UNORM,
+      PIPE_FORMAT_ETC2_RG11_SNORM,
+   };
+   const uint32_t tf = pan_query_compressed_formats(&pdev->kmod.dev->props);
+   for (unsigned i = 0; i < ARRAY_SIZE(fmts); i++) {
+      const struct pan_format fmt = pdev->formats.all[fmts[i]];
+      if (!fmt.hw || !(BITFIELD_BIT(fmt.texfeat_bit) & tf))
+         return false;
+   }
+   return true;
+}
 
 /* Does the texture unit decode any of BC1-BC3? Then the BC -> ASTC path is off, whatever else
  * the chip has: those formats stay native, and BC4/BC7 ride on the native BC3. */
@@ -119,26 +220,43 @@ panvk_bc_emu_carrier(const struct panvk_physical_device *pdev, VkFormat format)
    if (profile == PANVK_BC_EMU_NONE)
       return VK_FORMAT_UNDEFINED;
    const bool all = profile == PANVK_BC_EMU_ALL;
+   const bool etc2 = all && debug_get_option_bc_etc2() && bc_emu_native_etc2(pdev);
 
    switch (format) {
    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
+      if (etc2)
+         return VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
       return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+      if (etc2)
+         return VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
+      return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+      if (etc2)
+         return VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+      return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+      if (etc2)
+         return VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
+      return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+   case VK_FORMAT_BC2_UNORM_BLOCK:
+   case VK_FORMAT_BC3_UNORM_BLOCK:
+      if (etc2)
+         return VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+      return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC2_SRGB_BLOCK:
    case VK_FORMAT_BC3_SRGB_BLOCK:
+      if (etc2)
+         return VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
       return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC4_UNORM_BLOCK:
       return all ? VK_FORMAT_EAC_R11_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
    case VK_FORMAT_BC4_SNORM_BLOCK:
-      return VK_FORMAT_R8_SNORM;
+      return etc2 ? VK_FORMAT_EAC_R11_SNORM_BLOCK : VK_FORMAT_R8_SNORM;
    case VK_FORMAT_BC5_UNORM_BLOCK:
       return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
    case VK_FORMAT_BC5_SNORM_BLOCK:
-      return VK_FORMAT_R8G8_SNORM;
+      return etc2 ? VK_FORMAT_EAC_R11G11_SNORM_BLOCK : VK_FORMAT_R8G8_SNORM;
    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
       return VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -207,12 +325,26 @@ static enum panvk_bc_emu_variant
 bc_emu_variant(const struct panvk_physical_device *pdev, VkFormat format)
 {
    switch (panvk_bc_emu_carrier(pdev, format)) {
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+      return PANVK_BC_EMU_ETC2_BC1_RGB;
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+      return PANVK_BC_EMU_ETC2_BC1_RGBA;
+   case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
+      return (format == VK_FORMAT_BC2_UNORM_BLOCK ||
+              format == VK_FORMAT_BC2_SRGB_BLOCK)
+                ? PANVK_BC_EMU_ETC2_BC2
+                : PANVK_BC_EMU_ETC2_BC3;
    case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
    case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
       return PANVK_BC_EMU_ASTC;
    case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
       return PANVK_BC_EMU_EAC_R;
    case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
       return PANVK_BC_EMU_EAC;
    case VK_FORMAT_R8_SNORM:
    case VK_FORMAT_R8G8_SNORM:
@@ -225,16 +357,77 @@ bc_emu_variant(const struct panvk_physical_device *pdev, VkFormat format)
    }
 }
 
+bool
+panvk_bc_emu_has_buf_pipeline(const struct panvk_physical_device *pdev, VkFormat format)
+{
+   if (!panvk_bc_emu_format(pdev, format))
+      return false;
+
+   switch (bc_emu_variant(pdev, format)) {
+   case PANVK_BC_EMU_EAC:
+   case PANVK_BC_EMU_EAC_R:
+   case PANVK_BC_EMU_ASTC:
+   case PANVK_BC_EMU_F16:
+   case PANVK_BC_EMU_ETC2_BC1_RGB:
+   case PANVK_BC_EMU_ETC2_BC1_RGBA:
+   case PANVK_BC_EMU_ETC2_BC2:
+   case PANVK_BC_EMU_ETC2_BC3:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+panvk_bc_emu_can_drop_raw(const struct panvk_physical_device *pdev,
+                          const VkImageCreateInfo *pCreateInfo)
+{
+   if (!debug_get_option_bc_no_raw())
+      return false;
+   if (!panvk_bc_emu_has_buf_pipeline(pdev, pCreateInfo->format))
+      return false;
+   if (pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL)
+      return false;
+   if (pCreateInfo->usage &
+       (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+      return false;
+   if (pCreateInfo->flags &
+       (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_ALIAS_BIT |
+        VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+        VK_IMAGE_CREATE_DISJOINT_BIT))
+      return false;
+   if (pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+      /* Safe only when an explicit format list guarantees every view format
+       * uses the exact same linear carrier format (e.g. UNORM <-> SRGB pair
+       * of the same BC format). */
+      const VkImageFormatListCreateInfo *fmt_list =
+         vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      if (!fmt_list || fmt_list->viewFormatCount == 0)
+         return false;
+      const VkFormat base_carrier =
+         vk_format_srgb_to_linear(panvk_bc_emu_carrier(pdev, pCreateInfo->format));
+      for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+         const VkFormat c = panvk_bc_emu_carrier(pdev, fmt_list->pViewFormats[i]);
+         if (c == VK_FORMAT_UNDEFINED || vk_format_srgb_to_linear(c) != base_carrier)
+            return false;
+      }
+   }
+   return true;
+}
+
 struct bc_emu_key {
    uint32_t type;
    uint32_t variant;
    uint32_t is_3d;
+   uint32_t from_buf;
 };
 
 static VkResult
 bc_emu_get_layout(struct panvk_device *dev, VkPipelineLayout *layout_out)
 {
-   const struct bc_emu_key key = {.type = PANVK_BC_EMU_META_KEY, .variant = ~0u, .is_3d = 0};
+   const struct bc_emu_key key = {
+      .type = PANVK_BC_EMU_META_KEY, .variant = ~0u, .is_3d = 0, .from_buf = 0};
 
    /* Bindings as bc_decoder.glsl declares them. */
    const VkDescriptorSetLayoutBinding bindings[] = {
@@ -257,7 +450,7 @@ bc_emu_get_layout(struct panvk_device *dev, VkPipelineLayout *layout_out)
    };
    const VkPushConstantRange pc_range = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = 32,
+      .size = 48,
    };
    return vk_meta_get_pipeline_layout(&dev->vk, &dev->meta, &desc_info, &pc_range, &key,
                                       sizeof(key), layout_out);
@@ -265,7 +458,8 @@ bc_emu_get_layout(struct panvk_device *dev, VkPipelineLayout *layout_out)
 
 VkResult
 panvk_bc_emu_get_pipeline(struct panvk_device *dev, VkFormat format, bool is_3d,
-                          VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
+                          bool from_buf, VkPipeline *pipeline_out,
+                          VkPipelineLayout *layout_out)
 {
    VkResult result = bc_emu_get_layout(dev, layout_out);
    if (result != VK_SUCCESS)
@@ -274,32 +468,61 @@ panvk_bc_emu_get_pipeline(struct panvk_device *dev, VkFormat format, bool is_3d,
    const struct panvk_physical_device *pdev = to_panvk_physical_device(dev->vk.physical);
    const enum panvk_bc_emu_variant variant = bc_emu_variant(pdev, format);
 
-   /* The ASTC transcoder is for chips without BC1-BC3 only; never built where they are native. */
-   if (variant == PANVK_BC_EMU_ASTC && bc_emu_native_bc13(pdev))
+   /* The ASTC/ETC2 transcoders are for chips without BC1-BC3 only; never built where native. */
+   if ((variant == PANVK_BC_EMU_ASTC || variant >= PANVK_BC_EMU_ETC2_BC1_RGB) &&
+       bc_emu_native_bc13(pdev))
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
    const struct bc_emu_key key = {
-      .type = PANVK_BC_EMU_META_KEY, .variant = variant, .is_3d = is_3d};
+      .type = PANVK_BC_EMU_META_KEY,
+      .variant = variant,
+      .is_3d = is_3d,
+      .from_buf = from_buf,
+   };
    VkPipeline cached = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
    if (cached != VK_NULL_HANDLE) {
       *pipeline_out = cached;
       return VK_SUCCESS;
    }
 
-#define SPV(v, name)                                                                                  [v] = {{bc_emu_##name##_spv, sizeof(bc_emu_##name##_spv)},                                                {bc_emu_##name##_3d_spv, sizeof(bc_emu_##name##_3d_spv)}}
+#define SPV_IMG(v, name)                                                                          \
+   [v] = {                                                                                        \
+      {{bc_emu_##name##_spv, sizeof(bc_emu_##name##_spv)},                                        \
+       {bc_emu_##name##_3d_spv, sizeof(bc_emu_##name##_3d_spv)}},                                 \
+      {{NULL, 0}, {NULL, 0}},                                                                     \
+   }
+#define SPV_BOTH(v, name)                                                                         \
+   [v] = {                                                                                        \
+      {{bc_emu_##name##_spv, sizeof(bc_emu_##name##_spv)},                                        \
+       {bc_emu_##name##_3d_spv, sizeof(bc_emu_##name##_3d_spv)}},                                 \
+      {{bc_emu_##name##_buf_spv, sizeof(bc_emu_##name##_buf_spv)},                                \
+       {bc_emu_##name##_buf_3d_spv, sizeof(bc_emu_##name##_buf_3d_spv)}},                         \
+   }
    static const struct {
       const uint32_t *code;
       size_t size;
-   } spv[PANVK_BC_EMU_VARIANT_COUNT][2] = {
-      SPV(PANVK_BC_EMU_U32X4, u32x4), SPV(PANVK_BC_EMU_EAC, eac),     SPV(PANVK_BC_EMU_BC3, bc3),
-      SPV(PANVK_BC_EMU_SNORM8, snorm8), SPV(PANVK_BC_EMU_F16, f16),   SPV(PANVK_BC_EMU_ASTC, astc),
-      SPV(PANVK_BC_EMU_EAC_R, eac_r),
+   } spv[PANVK_BC_EMU_VARIANT_COUNT][2][2] = {
+      SPV_IMG(PANVK_BC_EMU_U32X4, u32x4),
+      SPV_BOTH(PANVK_BC_EMU_EAC, eac),
+      SPV_IMG(PANVK_BC_EMU_BC3, bc3),
+      SPV_IMG(PANVK_BC_EMU_SNORM8, snorm8),
+      SPV_BOTH(PANVK_BC_EMU_F16, f16),
+      SPV_BOTH(PANVK_BC_EMU_ASTC, astc),
+      SPV_BOTH(PANVK_BC_EMU_EAC_R, eac_r),
+      SPV_BOTH(PANVK_BC_EMU_ETC2_BC1_RGB, etc2_bc1_rgb),
+      SPV_BOTH(PANVK_BC_EMU_ETC2_BC1_RGBA, etc2_bc1_rgba),
+      SPV_BOTH(PANVK_BC_EMU_ETC2_BC2, etc2_bc2),
+      SPV_BOTH(PANVK_BC_EMU_ETC2_BC3, etc2_bc3),
    };
-#undef SPV
+#undef SPV_IMG
+#undef SPV_BOTH
+   if (!spv[variant][from_buf][is_3d].code)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
    const VkShaderModuleCreateInfo module_info = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = spv[variant][is_3d].size,
-      .pCode = spv[variant][is_3d].code,
+      .codeSize = spv[variant][from_buf][is_3d].size,
+      .pCode = spv[variant][from_buf][is_3d].code,
    };
    const VkComputePipelineCreateInfo pipeline_info = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -399,6 +622,14 @@ panvk_bc_emu_device_init(struct panvk_device *dev)
    simple_mtx_init(&dev->bc_emu.lock, mtx_plain);
    dev->bc_emu.buffer = VK_NULL_HANDLE;
    dev->bc_emu.memory = VK_NULL_HANDLE;
+
+   const struct panvk_physical_device *pdev = to_panvk_physical_device(dev->vk.physical);
+   if (panvk_bc_emu_profile(pdev) == PANVK_BC_EMU_ALL) {
+      const bool etc2 = debug_get_option_bc_etc2() && bc_emu_native_etc2(pdev);
+      mesa_logi("panvk: BC emulation active (BC1-BC5 -> %s, no_raw=%d)",
+                etc2 ? "ETC2/EAC" : "ASTC/EAC",
+                (int)debug_get_option_bc_no_raw());
+   }
 }
 
 void

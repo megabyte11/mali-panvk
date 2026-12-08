@@ -208,6 +208,23 @@ emit_blend_desc(const struct pan_blend_state *state, uint8_t rt_idx,
    }
 }
 
+/* Whether a logic op combines with the destination. CLEAR, COPY,
+ * COPY_INVERTED and SET overwrite the pixel unconditionally, so forward pixel
+ * kill can safely stay enabled. */
+static bool
+logicop_reads_dest(enum pipe_logicop func)
+{
+   switch (func) {
+   case PIPE_LOGICOP_CLEAR:
+   case PIPE_LOGICOP_COPY:
+   case PIPE_LOGICOP_COPY_INVERTED:
+   case PIPE_LOGICOP_SET:
+      return false;
+   default:
+      return true;
+   }
+}
+
 static bool
 blend_needs_shader(const struct pan_blend_state *state, unsigned rt_idx,
                    unsigned *ff_blend_constant)
@@ -360,7 +377,11 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
        */
       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
 
-      blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
+      /* A logic op that combines with the destination reads it: forward pixel
+       * kill must not drop earlier fragments of the same pixel. */
+      blend_info->any_dest_read |=
+         (bs.logicop_enable && logicop_reads_dest(bs.logicop_func)) ||
+         pan_blend_reads_dest(rt->equation);
 
       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;

@@ -25,11 +25,10 @@
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
 
-static bool
+static void
 cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
                          const VkBindDescriptorSetsInfoKHR *info)
 {
-   bool changed = false;
    unsigned dynoffset_idx = 0;
    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
       unsigned set_idx = i + info->firstSet;
@@ -40,25 +39,18 @@ cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
           desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
          desc_state->push_sets[set_idx]->descs.dev = 0;
 
-      if (desc_state->sets[set_idx] != set) {
-         desc_state->sets[set_idx] = set;
-         changed = true;
-      }
+      desc_state->sets[set_idx] = set;
 
       if (set) {
          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
-            const uint32_t off = info->pDynamicOffsets[dynoffset_idx++];
-            if (desc_state->dyn_buf_offsets[set_idx][b] != off) {
-               desc_state->dyn_buf_offsets[set_idx][b] = off;
-               changed = true;
-            }
+            desc_state->dyn_buf_offsets[set_idx][b] =
+               info->pDynamicOffsets[dynoffset_idx++];
          }
          desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
       }
    }
 
    assert(dynoffset_idx == info->dynamicOffsetCount);
-   return changed;
 }
 
 static struct panvk_descriptor_set *
@@ -391,15 +383,15 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
-      if (cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
-                                   pBindDescriptorSetsInfo))
-         gfx_state_set_dirty(cmdbuf, DESC_STATE);
+      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+                               pBindDescriptorSetsInfo);
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-      if (cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
-                                   pBindDescriptorSetsInfo))
-         compute_state_set_dirty(cmdbuf, DESC_STATE);
+      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+                               pBindDescriptorSetsInfo);
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
 }
 

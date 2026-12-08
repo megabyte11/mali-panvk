@@ -346,14 +346,18 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
          view->vk.view_format = vk_format_stencil_only(view->vk.view_format);
    }
 
-   /* BC4-BC7 emulated on this texture unit (panvk_bc_emu.h): a view in a BC format samples the
-    * hidden plane 1 in its carrier format. The transcoder's storage view names PLANE_1 itself; when
+   /* BC4-BC7 (or BC1-BC7) emulated on this texture unit (panvk_bc_emu.h): a view in a BC format
+    * samples the hardware carrier plane (plane 0 when no_raw, else hidden plane 1). The
+    * transcoder's storage view names PLANE_1 (or internal STORAGE on plane 0 when no_raw); when
     * the carrier is not block-compressed, that view is in texels rather than blocks. */
    bool bc_emu_view = false, bc_emu_alpha = false;
    const struct panvk_physical_device *bc_pdev = to_panvk_physical_device(device->vk.physical);
    if (panvk_bc_emu_format(bc_pdev, image->vk.format)) {
       const VkFormat carrier = panvk_bc_emu_carrier(bc_pdev, view->vk.view_format);
-      if (view->vk.aspects == VK_IMAGE_ASPECT_PLANE_1_BIT) {
+      if (view->vk.aspects == VK_IMAGE_ASPECT_PLANE_1_BIT ||
+          (image->bc_emu.no_raw &&
+           (view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+           (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
          if (!vk_format_is_compressed(panvk_bc_emu_carrier(bc_pdev, image->vk.format)))
             view->vk.extent = vk_image_mip_level_extent(&image->vk, view->vk.base_mip_level);
       } else if (carrier != VK_FORMAT_UNDEFINED) {
@@ -444,7 +448,7 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
 
    if (bc_emu_view) {
       view->pview.planes[0] = (struct pan_image_plane_ref){
-         .image = &image->planes[1].image,
+         .image = &image->planes[image->bc_emu.no_raw ? 0 : 1].image,
          .plane_idx = 0,
       };
    }

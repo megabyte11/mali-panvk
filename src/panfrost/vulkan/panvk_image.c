@@ -84,10 +84,11 @@ get_iusage(struct panvk_image *image, const VkImageCreateInfo *create_info)
 static unsigned
 get_plane_count(struct panvk_image *image)
 {
-   /* An emulated BC format carries its hidden hardware-format plane (panvk_bc_emu.h). */
+   /* An emulated BC format carries its hidden hardware-format plane (panvk_bc_emu.h),
+    * unless no_raw drops plane 0 and stores only the hardware carrier plane. */
    if (panvk_bc_emu_format(to_panvk_physical_device(image->vk.base.device->physical),
                            image->vk.format))
-      return 2;
+      return image->bc_emu.no_raw ? 1 : 2;
 
    bool combined_ds = vk_format_aspects(image->vk.format) ==
                       (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -159,7 +160,8 @@ select_plane_pfmt(struct panvk_image *image, uint64_t mod, unsigned plane)
       return select_depth_plane_pfmt(image, mod);
    }
 
-   if (plane == 1 && panvk_bc_emu_format(phys_dev, image->vk.format))
+   if ((image->bc_emu.no_raw ? plane == 0 : plane == 1) &&
+       panvk_bc_emu_format(phys_dev, image->vk.format))
       return vk_format_to_pipe_format(panvk_bc_emu_carrier(phys_dev, image->vk.format));
 
    VkFormat plane_format = vk_format_get_plane_format(image->vk.format, plane);
@@ -195,9 +197,11 @@ panvk_image_can_use_mod(struct panvk_image *image,
       if (image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT)
          return false;
 
-      /* Can't do AFBC if store/host copy is requested. */
-      if ((image->vk.usage | image->vk.stencil_usage) &
-          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+      /* Can't do AFBC if store/host copy is requested, or for no_raw emulated
+       * BC images whose carrier plane is written via compute imageStore. */
+      if (((image->vk.usage | image->vk.stencil_usage) &
+           (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) ||
+          image->bc_emu.no_raw)
          return false;
 
       /* Can't do AFBC on v7- if mutable format is requested. */
@@ -665,6 +669,13 @@ VkResult
 panvk_image_init(struct panvk_image *image,
                  const VkImageCreateInfo *pCreateInfo)
 {
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(image->vk.base.device->physical);
+
+   /* Decide raw-plane omission before get_plane_count() and before meta
+    * adjustments widen create_flags/usage. */
+   image->bc_emu.no_raw = panvk_bc_emu_can_drop_raw(phys_dev, pCreateInfo);
+
    /* Needs to happen early for some panvk_image_ helpers to work. */
    image->plane_count = get_plane_count(image);
 
