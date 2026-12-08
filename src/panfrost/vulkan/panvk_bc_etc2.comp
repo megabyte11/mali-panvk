@@ -83,8 +83,7 @@ layout(push_constant) uniform push_constants {
 #define OPT_FLIPS  0x40000u /* encode both flips instead of picking one */
 #define OPT_TAB8   0x80000u /* ETC1: 1D search over all 8 tables, not 3 */
 /* csf-v11/206: EAC by the search of csf-v11/200-203 (palette span LUT,
- * centred and least-squares base, PANVK_BC_LM_OPTS bits 20-21 candidates)
- eac_rgtc(w0, w1, false, 0, opts);
+ * centred and least-squares base, PANVK_BC_LM_OPTS bits 20-21 candidates). */
 #define OPT_EAC_SEARCH 0x400000u
 /* csf-v11/206: try the H mode on every block, not only on blocks whose
  * ETC1 error is above H_SKIP_ERR. */
