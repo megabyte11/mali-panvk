@@ -541,14 +541,17 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
    struct panvk_cache_flush_info full_flush = {0};
    add_memory_dependency(&full_flush, src.access, dst.access);
 
+   const bool host_write = (src.access & VK_ACCESS_2_HOST_WRITE_BIT) != 0;
+   const bool host_dst =
+      (dst.access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) != 0;
    const struct panvk_cache_flush_info src_clean = {
-      .l2 = full_flush.l2 & MALI_CS_FLUSH_MODE_CLEAN,
-      .lsc = full_flush.lsc & MALI_CS_FLUSH_MODE_CLEAN,
+      .l2 = host_dst ? MALI_CS_FLUSH_MODE_CLEAN : MALI_CS_FLUSH_MODE_NONE,
+      .lsc = host_dst ? MALI_CS_FLUSH_MODE_CLEAN : MALI_CS_FLUSH_MODE_NONE,
       .others = MALI_CS_OTHER_FLUSH_MODE_NONE,
    };
    const struct panvk_cache_flush_info dst_inv = {
-      .l2 = full_flush.l2 & MALI_CS_FLUSH_MODE_INVALIDATE,
-      .lsc = full_flush.lsc & MALI_CS_FLUSH_MODE_INVALIDATE,
+      .l2 = host_write ? MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE : MALI_CS_FLUSH_MODE_NONE,
+      .lsc = host_write ? MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE : MALI_CS_FLUSH_MODE_NONE,
       .others = full_flush.others,
    };
 
